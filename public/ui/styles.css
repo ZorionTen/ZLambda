@@ -916,3 +916,15 @@ noscript p {
     border-bottom: 0;
   }
 }
+
+.oauth-signed-in {
+  margin: 0 0 16px;
+  padding: 9px 11px;
+  background: #000;
+  color: #fff;
+  border: 2px solid #000;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  overflow-wrap: anywhere;
+}

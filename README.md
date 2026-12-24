@@ -1,86 +1,125 @@
 # ZLambda
 
-Dynamic GitHub release gateway for Render Free. ZLambda downloads a GitHub release (binary asset or source archive), runs it as a managed service on a local port, and exposes it under a route like `/app1` through a single public Caddy listener. Services can be managed via an admin REST API, a black-and-white admin console, or a remote MCP server with a self-contained OAuth 2.1 authorization server.
+Dynamic GitHub release gateway for Render Free. ZLambda downloads a GitHub release (binary asset or source archive), runs it as a managed service on a local port, and exposes it under a route like `/app1` through a single public Caddy listener. Services are managed via a cookie-authenticated admin REST API, a black-and-white admin console, or a remote MCP server with a self-contained OAuth 2.1 authorization server.
 
-Zero npm dependencies: Node.js >= 20 built-ins plus vendored `caddy` and `eget` binaries built by `scripts/build.sh`.
+User accounts and login sessions live in **PostgreSQL** (Render Postgres via Blueprint); service definitions (routes) live in a private **GitHub Gist** (or local JSON file for development). Passwords are hashed with scrypt and sessions use `HttpOnly` cookies.
+
+Zero other npm dependencies beyond `pg`: Node.js >= 20 built-ins plus vendored `caddy` and `eget` binaries built by `scripts/build.sh`.
 
 ## What it does
 
-- **Deploy from GitHub releases** — `eget` downloads the matching asset (substring match, e.g. `linux-amd64`) or `source` archive into a per-release directory under `SERVICES_DIR/<slug>/releases/<uuid>`.
+- **User accounts + sessions** — `users` and `sessions` tables in PostgreSQL, created automatically on boot. Passwords hashed with scrypt (`N=16384, r=8, p=1`, 64-byte key, 16-byte random salt); login sets a `zsession` cookie (`HttpOnly`, `SameSite=Lax`, `Secure` on https, `Max-Age` from `SESSION_TTL_MS`). No shared admin password/secret is configured anywhere.
+- **Bootstrap user** — on boot, if `BOOTSTRAP_EMAIL` and `BOOTSTRAP_PASSWORD` are set, ZLambda inserts that user when the email does not exist yet. Existing users are never overwritten.
+- **Deploy from GitHub releases** — `eget` downloads the matching asset (substring match, e.g. `linux-amd64`) or `source` archive into a staging directory.
 - **Process supervision** — each service gets a free port from `PORT_START..PORT_END`, a restricted environment, health check, crash auto-restart with exponential backoff, and process-group shutdown.
 - **Routing** — Caddy listens on `PORT` (public) and proxies `/<route>` to the service on `127.0.0.1:<port>` with `X-Forwarded-Prefix`; control plane stays on `127.0.0.1:CONTROL_PORT`.
-- **State persistence** — service definitions are stored in a private GitHub Gist (Render) or a local atomic JSON file (local dev), then rehydrated on boot.
-- **Admin console + API** — dark monochrome UI at `/` with Dashboard and Manage Services screens, backed by `/_admin/*`.
-- **Remote MCP + OAuth** — `POST /mcp` exposes Streamable HTTP (JSON response mode) MCP tools; OAuth 2.1 Dynamic Client Registration, Authorization Code + PKCE S256, rotating refresh tokens, and an admin-secret consent page.
+- **State persistence** — service definitions (including their `env`) are stored in a private GitHub Gist (Render) or a local atomic JSON file (local dev), then rehydrated on boot. PostgreSQL stores users and sessions only.
+- **Admin console + API** — dark monochrome UI at `/` with Dashboard and Manage Services screens, backed by `/_admin/*` (cookie session required).
+- **Remote MCP + OAuth** — `POST /mcp` exposes Streamable HTTP (JSON response mode) MCP tools; OAuth 2.1 Dynamic Client Registration, Authorization Code + PKCE S256, rotating refresh tokens, and a consent page where the resource owner signs in with their ZLambda account email/password (or approves from an existing session). OAuth tokens carry the user's email in `sub`.
 
 ## Architecture
 
 ```
-                        Render (public HTTPS via $PORT)
-                                     |
-                                 +-------+
-                                 | Caddy |  public listener :PORT
-                                 +---+---+
-                     /_admin/*       |        /, /ui/*, /mcp, /oauth/*, /.well-known/*
-        +---------------------------+---------------------------+
-        |  exact Bearer guard       |                           |
-        v                           v                           v
-  +-------------+          +--------------------------------------------------+
-  | Node control|          |  Control server (127.0.0.1:CONTROL_PORT)          |
-  | server      |<---------|  /_admin/*  admin API + UI static files           |
-  | (auth check)|          |  /oauth/*   authorize, token, register + consent  |
-  +-------------+          |  /mcp       MCP tools (JSON-RPC, stateless)        |
-        |                  +--------------------------------------------------+
-        | ServiceManager                   ^                    |
-        |                                  | rehydrate / persist|
-        v                                  |                    v
-  +----------------+            +---------------------+   +--------------------+
-  | services/<slug>/ |--spawn--->| service processes   |   | file store /       |
-  |   releases/<uuid>|           | 127.0.0.1:PORT_START|   | private Gist       |
-  +----------------+            | ..PORT_END          |   +--------------------+
-       ^                        +---------------------+
-       | eget download
-  GitHub Releases
+                  Render (public HTTPS via $PORT)          Render PostgreSQL
+                              |                           +------------------+
+                          +-------+                       | users            |
+                          | Caddy |  listener :PORT       | sessions         |
+                          +---+---+                       +--------+---------+
+        /_admin/*             | /auth/*                            ^
+   +--------------------------+--------------------------+          | AuthService
+   | (no Caddy auth guard)    |                          |          | (scrypt, tokens)
+   v                          v                          v          |
+ +------------------------------------------------------------------+---+
+ |  Control server (127.0.0.1:CONTROL_PORT)                             |
+ |  /auth/login|logout|me   cookie sessions (zsession, HttpOnly)        |
+ |  /_admin/*               session cookie + same-origin mutation check |
+ |  /oauth/*                authorize consent (account login), token,   |
+ |                          register + metadata; MCP Bearer tokens      |
+ |  /mcp                    MCP JSON-RPC tools (sub = account email)    |
+ |  /, /ui/*                static admin console (CSP, monochrome)      |
+ +------+---------------------------------------------------------------+
+        | ServiceManager (serial queue, rehydrate on boot)
+        v
+ +---------------------+        +-------------------------+      +-------------------+
+ | services/<slug>/    |--spawn>| service processes       |      | file store /      |
+ | releases/<uuid>/    |        | 127.0.0.1:PORT_START..  |      | private Gist      |
+ +---------------------+        +-------------------------+      | (route definitions)|
+        ^                                                       +-------------------+
+        | eget download
+   GitHub Releases
 ```
 
-Components: `src/index.js` (boot/shutdown), `src/control-server.js` (HTTP API, OAuth/MCP routes, static UI), `src/service-manager.js` (deploy/remove/rehydrate queue, ports, jobs, metrics), `src/process-supervisor.js` (child process groups + restart), `src/caddy.js` (Caddy config/admin client), `src/downloader.js` (eget), `src/health.js`, `src/metrics.js`, `src/validate.js`, `src/config.js`, `src/oauth.js`, `src/mcp.js`, `src/state/{file-store,gist-store}.js`, `public/` (console UI).
+Components: `src/index.js` (boot/shutdown, DB init + bootstrap user), `src/auth.js` (scrypt hashing, `PostgresUserStore`, `MemoryUserStore`, `AuthService`), `src/control-server.js` (auth routes, admin API, OAuth/MCP routes, static UI), `src/oauth.js` (OAuth 2.1 AS + consent HTML), `src/mcp.js` (MCP tools), `src/service-manager.js` (deploy/remove/rehydrate, ports, jobs, metrics), `src/process-supervisor.js`, `src/caddy.js`, `src/downloader.js`, `src/health.js`, `src/metrics.js`, `src/validate.js`, `src/config.js`, `src/state/{file-store,gist-store}.js`, `public/` (console UI), `scripts/add-user.js`, `scripts/build.sh`.
 
 ## Render Free constraints and how ZLambda respects them
 
-- **Ephemeral filesystem** — nothing durable is kept on disk. Service definitions are persisted to a private GitHub Gist via `GITHUB_TOKEN` and restored on every boot. Services are re-downloaded from GitHub on cold start.
-- **Sleep / spin-down / restarts** — on boot ZLambda rehydrates saved services sequentially; on shutdown (`SIGTERM`/`SIGINT`) it stops the control server, all services and Caddy in order. If Caddy crashes unexpectedly after boot, the process exits non-zero so Render restarts it.
+- **Ephemeral web filesystem** — nothing durable is kept on the web instance's disk. Service definitions are persisted to a private GitHub Gist via `GITHUB_TOKEN`; users and sessions are persisted in Render PostgreSQL. Services are re-downloaded from GitHub on cold start.
+- **Sleep / spin-down / restarts** — on boot ZLambda initializes the database schema, seeds the optional bootstrap user, and rehydrates saved services sequentially. On shutdown (`SIGTERM`/`SIGINT`) it stops the control server, all services, the database pool, and Caddy in order. If Caddy crashes unexpectedly after boot, the process exits non-zero so Render restarts it.
 - **Single public port** — Caddy owns `$PORT`; the control plane binds `127.0.0.1:CONTROL_PORT`, the Caddy admin API binds `127.0.0.1:CADDY_ADMIN_PORT`, and services bind `127.0.0.1:PORT_START..PORT_END`. Nothing else listens publicly.
-- **512 MB RAM shared** — small Node control plane, static Caddy, no npm dependencies; `MAX_SERVICES` defaults to 8 and is enforced.
-- **No root, no system packages** — `scripts/build.sh` downloads static `caddy` and `eget` binaries into `bin/` during the build.
+- **512 MB RAM shared** — small Node control plane, static Caddy, pooled Postgres connections (`max: 3`), and no heavy dependencies; `MAX_SERVICES` defaults to 8 and is enforced.
+- **No root, no system packages** — `scripts/build.sh` downloads static `caddy` and `eget` binaries into `bin/` during the build; `pg` is installed via `npm ci --omit=dev` from the committed lockfile.
 
 ## Quick deploy to Render (Blueprint)
 
 1. Push this repository to GitHub.
-2. In Render, **New → Blueprint** and select the repo (`render.yaml` defines a single free `web` service named `zlambda`, build `bash scripts/build.sh`, start `node src/index.js`).
-3. Set these environment variables (Blueprint handles some automatically):
+2. In Render, **New → Blueprint** and select the repo. `render.yaml` defines a free PostgreSQL database `zlambda-db` (`databaseName: zlambda`) and a free `web` service `zlambda` with build `npm ci --omit=dev && bash scripts/build.sh` and start `node src/index.js`.
+3. `DATABASE_URL` is wired automatically from the `zlambda-db` database (`fromDatabase`, `property: connectionString`). `OAUTH_SECRET` and `PORT=10000`, `STATE_BACKEND=gist`, `MAX_SERVICES=8` are set by the Blueprint. Set the remaining variables manually:
 
 | Variable | Required | Notes |
 | --- | --- | --- |
-| `ADMIN_SECRET` | Yes | Auto-generated by Blueprint (`generateValue: true`). Must be at least 16 chars. Use hex/alphanumeric only (see Caddy secret caveat). Used for console login, API Bearer auth, and OAuth consent. |
-| `GITHUB_TOKEN` | Yes for gist backend | Classic personal access token with `gist` + `repo` scopes (or `public_repo` if all source repos are public; `gist` is always required). Set manually in Render (`sync: false`). |
-| `GIST_ID` | Recommended | Id of the private Gist used for state. If omitted, ZLambda discovers an existing gist named `zlambda-state` with `zlambda-state.json` or creates a new private one and logs its id. Set it to reuse the same gist reliably across restarts. |
-| `OAUTH_SECRET` | Recommended | Auto-generated by Blueprint (`generateValue: true`). HMAC signing key for OAuth codes/tokens/client ids. If unset, derived deterministically from `ADMIN_SECRET`. |
+| `DATABASE_URL` | Yes (auto via Blueprint) | PostgreSQL connection string (`postgres://` or `postgresql://`). Render provides this from `zlambda-db`. |
+| `OAUTH_SECRET` | Yes (auto via Blueprint) | HMAC signing key for OAuth codes, access/refresh tokens and client ids. At least 16 characters; `generateValue: true`. |
+| `GITHUB_TOKEN` | Yes for gist backend | Classic personal access token with `gist` + `repo` scopes (or `public_repo` if all source repos are public; `gist` is always required). Set manually (`sync: false`). |
+| `GIST_ID` | Recommended | Id of the private Gist used for service route state. If omitted, ZLambda discovers an existing gist named `zlambda-state` with `zlambda-state.json` or creates one and logs its id. |
+| `BOOTSTRAP_EMAIL` | Optional (recommended for first boot) | Email of the initial account. Must be set together with `BOOTSTRAP_PASSWORD`. Set manually (`sync: false`); use a real address you control. |
+| `BOOTSTRAP_PASSWORD` | Optional (recommended for first boot) | Password for the initial account, 8–256 characters. Must be set together with `BOOTSTRAP_EMAIL`. Set manually (`sync: false`). |
 | `STATE_BACKEND` | No | `gist` (default) or `file`. Blueprint sets `gist`. |
-| `PUBLIC_URL` | No | Defaults to `RENDER_EXTERNAL_URL` (e.g. `https://zlambda.onrender.com`), then `http://127.0.0.1:${PORT}`. No trailing slash. Drives OAuth issuer/redirect metadata. |
+| `PUBLIC_URL` | No | Defaults to `RENDER_EXTERNAL_URL` (e.g. `https://zlambda.onrender.com`), then `http://127.0.0.1:${PORT}`. No trailing slash. Drives OAuth issuer/redirect metadata and same-origin checks. |
 | `MAX_SERVICES` | No | Default `8`; Blueprint sets `8`. |
 
-4. Deploy. Open `https://<your-service>.onrender.com/` and login with `ADMIN_SECRET`.
+4. Deploy. Open `https://<your-service>.onrender.com/` and log in with the bootstrap email/password you configured.
 5. MCP endpoint: `https://<your-service>.onrender.com/mcp`.
+
+### Users, bootstrap and password management
+
+- On every boot, if both `BOOTSTRAP_EMAIL` and `BOOTSTRAP_PASSWORD` are set:
+  - If no user with that normalized (trimmed, lowercased) email exists, ZLambda creates it with a scrypt hash and logs `[auth] Seeded user <email>` / `[auth] Seeded bootstrap user <email>`.
+  - If the user already exists, its password is **never overwritten**; ZLambda logs `[auth] Bootstrap user already exists`.
+- After the first successful boot you may remove `BOOTSTRAP_EMAIL` and `BOOTSTRAP_PASSWORD` from Render (or leave them; they are a no-op once the user exists). Changing `BOOTSTRAP_PASSWORD` later does **not** change the stored password.
+- Add another user (existing emails are left unchanged):
+  ```bash
+  DATABASE_URL='postgresql://...' npm run user:add -- admin@example.com 'change-me-now'
+  ```
+- To rotate a password: delete the user row in PostgreSQL (sessions cascade) and add the user again with `npm run user:add` or the bootstrap env vars, or update `users.password_hash` directly with a new scrypt hash. Deleting a user immediately invalidates their cookie sessions.
+- Tables are created automatically on boot:
+  - `users(id BIGSERIAL PK, email TEXT UNIQUE, password_hash TEXT, created_at TIMESTAMPTZ)`
+  - `sessions(token_hash CHAR(64) PK, user_id BIGINT REFERENCES users(id) ON DELETE CASCADE, expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ)` with indexes on `user_id` and `expires_at`.
+- `sessions.token_hash` stores only `sha256(raw_token)` in hex; the raw session token exists only in the browser's `zsession` cookie.
+- Emails are trimmed and lowercased; validation is a simple `local@domain.tld` check (max 254 chars). Passwords must be 8–256 characters.
 
 ### GitHub token and Gist setup
 
 - Create a **classic** PAT at GitHub → Settings → Developer settings → Personal access tokens → Tokens (classic) with scopes `gist` and `repo` (or `gist` + `public_repo`). Fine-grained tokens are not supported by the Gist API.
 - **State auto-discovery**: when `GIST_ID` is empty, ZLambda pages through your gists looking for `description === "zlambda-state"` with a `zlambda-state.json` file whose content is valid state, and uses it. Otherwise it creates a new private gist with that description/filename and logs `Created private state gist <id>; set GIST_ID=<id> to reuse it across restarts`. Set `GIST_ID` in Render to pin it.
-- The gist stores service definitions including `env` values in plain text. Treat the gist and token as secrets.
+- The gist stores service definitions including `env` values in plain text. Treat the gist and token as secrets. PostgreSQL stores only user accounts and sessions (no service state).
+
+## Authentication endpoints (cookie sessions)
+
+All responses are JSON with `Content-Type: application/json; charset=utf-8` and `Cache-Control: no-store`. Cookie: `zsession=<raw token>; Path=/; HttpOnly; SameSite=Lax; Max-Age=<seconds>` plus `; Secure` when `PUBLIC_URL` starts with `https://`.
+
+| Method & path | Body / auth | Response |
+| --- | --- | --- |
+| `POST /auth/login` | JSON `{"email":"...","password":"..."}` (max 16 KB) + same-origin `Origin` (or `Referer`/`Sec-Fetch-Site`) | `200 {"ok":true,"user":{"id":"<id>","email":"<email>"}}` + `Set-Cookie: zsession=...`; `401 {"error":"invalid_credentials"}` on any bad email/password; `429 {"error":"too_many_attempts","error_description":"..."}` after 10 failed attempts in 5 minutes for the same IP+email bucket or the same email globally, or when login scrypt capacity is saturated |
+| `POST /auth/logout` | Cookie (optional) | Deletes the session if present, clears cookie (`Max-Age=0`), `200 {"ok":true}` |
+| `GET /auth/me` | Cookie | `200 {"user":{"id":"<id>","email":"<email>"}}` or `401 {"error":"unauthorized"}` |
+
+- **Rate limiting**: 10 failed login attempts per 5 minutes per `ip|normalized-email` bucket **and** per normalized email (`email|*`) bucket (in-memory). A successful login clears both buckets; malformed emails are bucketed under their trimmed, lowercased string. `ip` comes from the first `X-Forwarded-For` entry, falling back to the socket address; Caddy's default `reverse_proxy` replaces any inbound `X-Forwarded-For` with the immediate peer IP, so clients cannot spoof the value Node sees, and the per-email bucket caps brute force even when IP attribution is coarse. Login-path scrypt work is concurrency-limited (`maxScryptConcurrent=2`, queue `maxScryptQueue=20`); excess concurrent logins get `429 {"error":"too_many_attempts"}` without starting a scrypt computation.
+- **Same-origin / CSRF protection (fail closed)**: state-changing cookie/browser endpoints (`POST /auth/login`, `POST /auth/logout`, non-GET/HEAD `/_admin/*`, `POST /oauth/authorize`) require same-origin evidence and otherwise reject with `403 {"error":"cross_origin_request"}`. If `Origin` is present it must exactly match the `PUBLIC_URL` origin. Otherwise `Sec-Fetch-Site` (if present) must be `same-origin` or `none`, and `Referer` (if present) must match the `PUBLIC_URL` origin. A request with **none** of `Origin`, `Referer`, or `Sec-Fetch-Site` is denied. Browsers send these headers automatically; non-browser clients (curl, scripts) must send `-H "Origin: $ZLAMBDA"` (or a matching `Referer`/`Sec-Fetch-Site: same-origin`). OAuth token/register/metadata and MCP endpoints are machine-to-machine and keep their existing behavior (CORS on public MCP/OAuth endpoints).
+- **Error semantics**: login never reveals whether the email or the password was wrong (`401 invalid_credentials`); validation errors on registration/seed are `400`; database failures map to generic `500`.
 
 ## Admin REST API
 
-All `/_admin/*` requests require `Authorization: Bearer <ADMIN_SECRET>` (Caddy rejects mismatches first, then Node re-checks timing-safely). Errors are JSON `{"error":"message"}` with `Content-Type: application/json; charset=utf-8` and `Cache-Control: no-store`. Bodies are size-limited.
+All `/_admin/*` requests require a valid `zsession` cookie (checked in Node on every request). Errors are JSON `{"error":"message"}` with `Cache-Control: no-store`. Non-GET/HEAD requests also require the same-origin check described above.
 
 | Method & path | Description |
 | --- | --- |
@@ -94,15 +133,26 @@ Service descriptor fields: `route, status, repo, tag, asset, startCmd, env, port
 
 ```bash
 export ZLAMBDA=https://zlambda.onrender.com
-export ADMIN_SECRET=your-admin-secret
+# local dev: export ZLAMBDA=http://127.0.0.1:10000
+export COOKIES=/tmp/zlambda-cookies.txt
+
+# login (writes the zsession cookie into the cookie jar)
+# Non-browser clients must send a same-origin Origin header on state-changing requests.
+curl -sS -c "$COOKIES" -X POST "$ZLAMBDA/auth/login" \
+  -H "Origin: $ZLAMBDA" \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"admin@example.com","password":"change-me-now"}'
+
+# who am I
+curl -sS -b "$COOKIES" "$ZLAMBDA/auth/me"
 
 # health
-curl -H "Authorization: Bearer $ADMIN_SECRET" "$ZLAMBDA/_admin/health"
+curl -sS -b "$COOKIES" "$ZLAMBDA/_admin/health"
 
 # deploy / replace a service (blocks until healthy)
-curl -X POST "$ZLAMBDA/_admin/deploy" \
-  -H "Authorization: Bearer $ADMIN_SECRET" \
-  -H "Content-Type: application/json" \
+curl -sS -b "$COOKIES" -X POST "$ZLAMBDA/_admin/deploy" \
+  -H "Origin: $ZLAMBDA" \
+  -H 'Content-Type: application/json' \
   -d '{
     "route": "/app1",
     "repo": "owner/repo",
@@ -113,22 +163,27 @@ curl -X POST "$ZLAMBDA/_admin/deploy" \
   }'
 
 # list services
-curl -H "Authorization: Bearer $ADMIN_SECRET" "$ZLAMBDA/_admin/routes"
+curl -sS -b "$COOKIES" "$ZLAMBDA/_admin/routes"
 
 # metrics
-curl -H "Authorization: Bearer $ADMIN_SECRET" "$ZLAMBDA/_admin/metrics"
+curl -sS -b "$COOKIES" "$ZLAMBDA/_admin/metrics"
 
 # delete /app1 (slug without leading slash; %2Fapp1 also works)
-curl -X DELETE -H "Authorization: Bearer $ADMIN_SECRET" "$ZLAMBDA/_admin/routes/app1"
+curl -sS -b "$COOKIES" -X DELETE "$ZLAMBDA/_admin/routes/app1" \
+  -H "Origin: $ZLAMBDA"
 
-# malformed / invalid routes return 400; unknown routes 404; service cap 409
+# logout (invalidates the session server-side and clears the cookie)
+curl -sS -b "$COOKIES" -X POST "$ZLAMBDA/auth/logout" \
+  -H "Origin: $ZLAMBDA"
 ```
+
+For local HTTP (no TLS) use `-H "Origin: http://127.0.0.1:10000"` on POST/DELETE requests.
 
 Validation rules for deploy: `route` matches `^/[a-z0-9][a-z0-9._-]{0,62}$` and is not reserved (`/_admin`, `/ui`, `/mcp`, `/oauth`, `/.well-known`); `repo` is `owner/name`; `tag` defaults to `latest`; `asset` defaults to `source`; `startCmd` is a non-empty shell command; `env` is an object of string values (max 64 entries, keys `[A-Za-z_][A-Za-z0-9_]*`, values max 4096 chars; `PORT`, `HOST`, `HOSTNAME`, `BIND_HOST` are reserved).
 
 ## Admin Console UI
 
-- Served at `/` (static files from `public/`; `/ui/*`). It is admin-only: all data comes from `/_admin/*`; the login screen validates `ADMIN_SECRET` against `GET /_admin/health` and keeps the secret in `sessionStorage` only (never in URLs).
+- Served at `/` (static files from `public/`; `/ui/*`). All data comes from `/auth/*` and `/_admin/*`. The console signs in with email + password via `POST /auth/login` (session cookie is `HttpOnly`, so JavaScript never handles the session token) and logs out via `POST /auth/logout`.
 - **Dashboard** — running/total services, service CPU, service memory, control-plane RSS, total restarts, uptime; live service table (route, repo:tag, status, port, pid, CPU, memory, uptime, restarts), polling every 5s with manual refresh.
 - **Manage Services** — deploy/replace form (route, repo, tag, asset, startCmd, env lines), edit (populates form), delete with two-step confirmation, status line for operation results.
 - **Strict monochrome**: only pure `#000` / `#fff` (CSS custom properties `--b`, `--w`); no grays, opacity, shadows or gradients. CSP `default-src 'self'; style-src 'self'; script-src 'self'; ... frame-ancestors 'none'` on HTML; no inline scripts/styles.
@@ -153,24 +208,27 @@ It is stateless Streamable HTTP with JSON responses (no SSE stream): send `POST 
 | `GET/POST /oauth/authorize` | Consent page + decision |
 | `POST /oauth/token` | Authorization Code + PKCE and Refresh Token grants |
 
-Public OAuth/MCP endpoints send permissive CORS (`Access-Control-Allow-Origin: *`, exposed `WWW-Authenticate`, `MCP-Protocol-Version`) and answer preflight `OPTIONS` with `204`; admin UI/API endpoints do not send CORS headers. `401`/`403` on `/mcp` include `WWW-Authenticate: Bearer ... resource_metadata="<PUBLIC_URL>/.well-known/oauth-protected-resource"`.
+Public OAuth/MCP endpoints send permissive CORS (`Access-Control-Allow-Origin: *`, exposed `WWW-Authenticate`, `MCP-Protocol-Version`) and answer preflight `OPTIONS` with `204`; admin UI/API and `/auth/*` endpoints do not send CORS headers. `401`/`403` on `/mcp` include `WWW-Authenticate: Bearer ... resource_metadata="<PUBLIC_URL>/.well-known/oauth-protected-resource"`.
 
 ### OAuth flow summary
 
 1. Client discovers metadata from `/.well-known/oauth-protected-resource` (or from the `WWW-Authenticate` hint on a `401` from `/mcp`).
 2. Client registers via `POST /oauth/register` with `redirect_uris` (1–10 https URLs, or http for `localhost`/`127.0.0.1`/`[::1]`, no fragments/credentials) and optional `client_name`, `token_endpoint_auth_method` (`none` default, or `client_secret_post`). Response contains a signed `client_id` (and one-time `client_secret` for confidential clients; only its SHA-256 hash is embedded in `client_id`). Registration is rate-limited to 20/min per IP.
 3. Client generates PKCE `code_verifier` and `code_challenge = base64url(sha256(verifier))`, then opens `/oauth/authorize?response_type=code&client_id=...&redirect_uri=...&code_challenge=...&code_challenge_method=S256&scope=mcp:deploy&resource=<PUBLIC_URL>/mcp&state=...`.
-4. Browser shows the ZLambda consent page listing the client name, exact redirect URI, scope and resource, with a warning that approving allows the client to deploy/delete services via MCP. The admin enters `ADMIN_SECRET` and clicks `AUTHORIZE` (or `DENY`). Bad secret re-renders the page with `401 ACCESS DENIED — INVALID ADMIN SECRET`.
+4. Browser shows the ZLambda consent page listing the client name, exact redirect URI, scope and resource, with a warning that approving allows the client to deploy/delete services via MCP.
+   - **Not signed in**: the page asks for the ZLambda account `EMAIL` and `PASSWORD` (no shared secret). Submitting `AUTHORIZE` with valid credentials logs the user in (sets a `zsession` cookie on the redirect response) and issues the authorization code; wrong credentials re-render the page with `401 ACCESS DENIED — INVALID EMAIL OR PASSWORD`. `DENY` works without signing in.
+   - **Already signed in** (valid `zsession` cookie): the page shows `SIGNED IN AS <email>` and only the `AUTHORIZE` / `DENY` buttons (no password fields).
+   - Same-origin check applies to `POST /oauth/authorize` (cross-origin form posts get `403 cross_origin_request`). Browsers send `Origin` automatically on the form POST; non-browser clients must send `-H "Origin: <PUBLIC_URL>"` (or matching `Referer`/`Sec-Fetch-Site: same-origin`).
 5. Redirect to the exact registered `redirect_uri` with `code`, `state`, `iss` (or `error`, `error_description`, `state`, `iss` on failure/denial).
 6. `POST /oauth/token` (form-urlencoded): `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier` (plus `client_secret` for confidential clients). Returns `{access_token, token_type:"Bearer", expires_in:3600, refresh_token, scope:"mcp:deploy"}` with `Cache-Control: no-store`, `Pragma: no-cache`.
-7. Refresh: `grant_type=refresh_token&refresh_token=...&client_id=...` rotates both tokens (old refresh token is consumed and cannot be reused; scope can only narrow, never broaden).
+7. Refresh: `grant_type=refresh_token&refresh_token=...&client_id=...` rotates both tokens (old refresh token is consumed and cannot be reused; scope can only narrow, never broaden; the user `sub` is preserved).
 
-Token lifetimes: auth code 300s, access token 3600s, refresh token 30 days. Token format: `base64url(JSON).base64url(HMAC-SHA256)`. Client ids and tokens are signed with `OAUTH_SECRET`.
+Token lifetimes: auth code 300s, access token 3600s, refresh token 30 days. Token format: `base64url(JSON).base64url(HMAC-SHA256)`. Client ids and tokens are signed with `OAUTH_SECRET`. The `sub` claim is the signed-in user's email on authorization codes, access tokens and refresh tokens.
 
 ### Client setup (generic)
 
 - In any MCP client that supports remote Streamable HTTP servers, add a server with URL `https://<your-service>.onrender.com/mcp`.
-- On first connect the client should discover OAuth metadata, register itself (DCR) or accept a pre-registered client, then open the authorization URL in a browser. Approve on the ZLambda consent page using `ADMIN_SECRET`.
+- On first connect the client should discover OAuth metadata, register itself (DCR) or accept a pre-registered client, then open the authorization URL in a browser. Sign in on the ZLambda consent page with a ZLambda account email/password (or approve directly if already signed in to the console).
 - Clients that support OAuth should use PKCE S256; clients with pre-configured credentials can use `client_secret_post`.
 - Tools appear after `initialize` → `notifications/initialized` → `tools/list`.
 
@@ -202,81 +260,94 @@ MCP protocol versions supported: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 ## Deploy pipeline, ordering and rollback
 
 1. Validate the definition; reject non-object input and reserved/invalid routes.
-2. Enforce `MAX_SERVICES` for new routes (replacement does not count twice).
-3. Create a fresh per-release directory `SERVICES_DIR/<slug>/releases/<uuid>` and download with `eget` into it (asset substring or `--source`); source archives with a single top-level directory are flattened. Release directories are stable and never renamed while a process runs, so apps that cache their working directory or binary path at startup keep working.
-4. Allocate a free port from `PORT_START..PORT_END` and start the candidate process from its release directory on that port (detached process group, `shell: true`, restricted env). The health check polls `GET /` on `127.0.0.1:<port>` until any status `< 500`; it fails fast if the process exits, times out with `504`, or fails with `502`.
-5. Update Caddy atomically: read the current route array and `PATCH` the whole array with the new route (`@id` `zlambda-svc-<slug>`, matching `/<slug>` and `/<slug>/*`, stripping the prefix, setting `X-Forwarded-Prefix: /<slug>`, reverse proxy to the new port), replacing any existing route with that id in one config load (`upsertServiceRoute`). The old process keeps serving on its old port until commit.
+2. Enforce `MAX_SERVICES` for new routes (replacement does not count twice) and allocate a free port from `PORT_START..PORT_END`.
+3. Download with `eget` into a fresh immutable release directory `SERVICES_DIR/<slug>/releases/<uuid>` (asset substring or `--source`); source archives with a single top-level directory are flattened. The release directory is never renamed while the process runs, so apps that cache `cwd` keep working.
+4. Start the candidate process from that release directory on the new port (detached process group, `shell: true`, restricted env). The health check polls `GET /` on `127.0.0.1:<port>` until any status `< 500`; it fails fast if the process exits, times out with `504`, or fails with `502`.
+5. Update Caddy atomically: `upsertServiceRoute` PATCHes the route array with the route `@id` `zlambda-svc-<slug>` (`/<slug>` and `/<slug>/*`, strip prefix, `X-Forwarded-Prefix: /<slug>`, reverse proxy to the new port). The old process keeps serving on its old port until commit.
 6. Persist state (`file`: write temp + atomic rename; `gist`: PATCH).
-7. Commit: promote the candidate (enable auto-restart, keep its cwd on the release directory), register it as active (including the release directory and the `SERVICES_DIR/<slug>` root), stop the old process and release its old port, then delete only the old release directory asynchronously — the shared `SERVICES_DIR/<slug>` root stays.
+7. Commit: promote the candidate (enable auto-restart), stop the old process and release its old port, remove the previous release directory asynchronously.
 
-**Failure/rollback**: before commit, a failure restores the previous Caddy route atomically with one `PATCH` (`upsertServiceRoute(oldRouteConfig)` on the same route id, or removes the new route when there was no previous instance), stops the candidate, deletes only the candidate's release directory, releases the new port, and best-effort re-saves the previous state. For a brand-new service the now-empty `SERVICES_DIR/<slug>` root is also removed. The old service and its release directory remain untouched and routed. If state persistence fails, the deployment is rolled back the same way (old route restored, candidate removed). Replacements allocate a new port while the old process is alive, so a replaced service usually moves to a different port.
+**Failure/rollback**: before commit, a failure restores the previous Caddy route (upserting the old route config, or removing the new route for a brand-new service), stops the candidate, removes only the candidate's release directory (and the empty slug root for a brand-new service), releases the new port, and best-effort re-saves the previous state. The old service remains running and routed on its old port/release directory. If state persistence fails, the deployment is rolled back (old route restored). Replacements allocate a new port while the old process is alive, so a replaced service usually moves to a different port.
 
-**Caddy routing updates**: `CaddyClient.ensureControlRoutes()` installs the three control routes (`zlambda-admin-auth`, `zlambda-admin`, `zlambda-public`), preserving any existing non-control routes, with one atomic `PATCH` of the whole route array — no transient missing guard/proxy routes while booting. Service route installs and replacements use the same atomic whole-array `PATCH` (`upsertServiceRoute`); a single route removal uses `DELETE /id/<route-id>`. Rollback restores the old service route in one atomic `PATCH`.
-
-**Delete**: removes the Caddy route, stops the process group, releases the port, deletes the runtime directory `SERVICES_DIR/<slug>` (all releases), then saves state.
+**Delete**: removes Caddy route, stops process group, releases port, deletes `SERVICES_DIR/<slug>`, then saves state.
 
 **Auto-restart**: promoted processes restart on unexpected exit with exponential backoff (`RESTART_BASE_DELAY_MS` doubling to `RESTART_MAX_DELAY_MS`); restart count is shown in routes/metrics and resets after 30s of stability.
 
 ## Security model and limitations
 
-- **Admin auth**: `/_admin/*` requires the exact `Authorization: Bearer <ADMIN_SECRET>` header, checked by a Caddy matcher guard and again in Node with a timing-safe comparison. The console keeps the secret in `sessionStorage` only.
-- **Self-contained OAuth AS**: ZLambda is its own OAuth 2.1 authorization server using HMAC-SHA256 signed tokens; no external IdP or database. Consent requires `ADMIN_SECRET`, so only an admin can authorize a client. Redirect URIs must exactly match a registered URI; invalid `client_id`/`redirect_uri` render an HTML error and never redirect. PKCE `S256` is mandatory; state is echoed; `iss` is included.
-- **Replay protection is in-memory**: consumed auth-code and refresh-token `jti`s live in a bounded in-memory map. A process restart loses that map, so a still-unexpired code/refresh token captured before restart could be replayed once after restart. Access tokens are stateless and not tracked. Restart is infrequent on Render Free (spin-down after inactivity), and codes live 5 minutes.
-- **Revocation**: rotate `OAUTH_SECRET` to immediately invalidate all issued OAuth access/refresh tokens, authorization codes and registered `client_id`s. Rotate `ADMIN_SECRET` to change console/API access and OAuth consent (when `OAUTH_SECRET` is unset it also derives from `ADMIN_SECRET`, so OAuth tokens are invalidated too; set `OAUTH_SECRET` explicitly to rotate them independently).
-- **Token lifetimes**: access tokens 1 hour; refresh tokens 30 days, rotating single-use; auth codes 5 minutes, single-use.
-- **Service isolation**: services receive only allowlisted base env vars (`PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LD_LIBRARY_PATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) plus the deployer's `env`; `ADMIN_SECRET`, `OAUTH_SECRET`, `GITHUB_TOKEN` and other host env variables are never injected. `PORT`, `HOST`, `HOSTNAME`, `BIND_HOST` are forced to the allocated port and `127.0.0.1` (`HOST`/`HOSTNAME`/`BIND_HOST` cannot be overridden).
-- **Shell trust boundary**: `startCmd` is executed with `shell: true` as the same OS user as ZLambda. Anyone who can deploy (admin secret, admin API, or an authorized MCP client) has effective admin/code-execution control. Only authorize MCP clients you trust; the consent page warns about this.
-- **Transport/headers**: HTML responses carry a strict CSP (`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`) and `X-Frame-Options: DENY`; all responses include `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; API/OAuth responses use `Cache-Control: no-store` (metadata `public, max-age=300`). Request logs record method, pathname (no query string), and status — never `Authorization` headers or tokens.
+- **Account auth**: every `/_admin/*` request is authenticated in Node from the `zsession` cookie by looking up `sha256(token)` in the `sessions` table (joined to `users`, not expired). No shared admin password exists in env or Caddy config. Cookies are `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` when `PUBLIC_URL` is https. Logout deletes the session row and expires the cookie.
+- **Password storage**: scrypt (async, N=16384, r=8, p=1, 64-byte key, 16-byte random salt) encoded as `scrypt$16384$8$1$<salt-b64url>$<hash-b64url>`; verification uses timing-safe comparison and parses parameters from the stored hash. Login performs a dummy scrypt verification for unknown emails to reduce timing differences and always returns the same `invalid_credentials` error.
+- **CSRF / same-origin (fail closed)**: cookie-authenticated mutations (`/_admin/*` non-GET/HEAD, `/auth/login`, `/auth/logout`, `/oauth/authorize` POST) require same-origin evidence: an exact same-origin `Origin`, or (when `Origin` is absent) a matching `Referer` and/or `Sec-Fetch-Site: same-origin`/`none`. Requests with none of those headers, or with cross-origin values, receive `403 cross_origin_request`. Non-browser clients (curl, scripts) must explicitly send `-H "Origin: $ZLAMBDA"` (or a matching `Referer`/`Sec-Fetch-Site`).
+- **Self-contained OAuth AS**: ZLambda is its own OAuth 2.1 authorization server using HMAC-SHA256 signed tokens; no external IdP or database for OAuth state. Consent requires signing in to a real ZLambda user account (or an existing session). Redirect URIs must exactly match a registered URI; invalid `client_id`/`redirect_uri` render an HTML error and never redirect. PKCE `S256` is mandatory; state is echoed; `iss` is included.
+- **OAuth replay protection is in-memory**: consumed auth-code and refresh-token `jti`s live in a bounded in-memory map. A process restart loses that map, so a still-unexpired code/refresh token captured before restart could be replayed once after restart. Access tokens are stateless and not tracked.
+- **Revocation**: rotate `OAUTH_SECRET` to immediately invalidate all issued OAuth access/refresh tokens, authorization codes and registered `client_id`s. Sessions are independent: delete the user's `sessions` rows (or the user row, which cascades) or call `POST /auth/logout` to revoke cookie sessions. Deleting/disabling a user prevents future logins and invalidates their cookie sessions, but already-issued stateless OAuth tokens remain valid until expiry (access 1h, refresh up to 30d) unless `OAUTH_SECRET` is rotated.
+- **Token lifetimes**: access tokens 1 hour; refresh tokens 30 days, rotating single-use; auth codes 5 minutes, single-use. Session lifetime defaults to 7 days (`SESSION_TTL_MS`) and is enforced both in SQL (`expires_at > now()`) and in Node.
+- **Service isolation**: services receive only allowlisted base env vars (`PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LD_LIBRARY_PATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) plus the deployer's `env`; `DATABASE_URL`, `OAUTH_SECRET`, `BOOTSTRAP_PASSWORD`, `GITHUB_TOKEN` and other host env variables are never injected. `PORT`, `HOST`, `HOSTNAME`, `BIND_HOST` are forced to the allocated port and `127.0.0.1` (`HOST`/`HOSTNAME`/`BIND_HOST` cannot be overridden).
+- **Shell trust boundary**: `startCmd` is executed with `shell: true` as the same OS user as ZLambda. Anyone who can sign in (or approve an MCP client) has effective service code-execution control. Only authorize MCP clients you trust; the consent page warns about this.
+- **Transport/headers**: HTML responses carry a strict CSP (`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`) and `X-Frame-Options: DENY`; all responses include `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; API/OAuth/auth responses use `Cache-Control: no-store` (metadata `public, max-age=300`). Request logs record method, pathname (no query string), and status — never `Authorization`, `Cookie` headers, passwords, or tokens.
 - **CORS**: only `/mcp`, `/oauth/*`, and `/.well-known/*` send CORS headers.
 
 ### Caveats and limits
 
 - **512 MB RAM is shared** by Caddy, the Node control plane, and all service processes. `MAX_SERVICES` defaults to 8; deploy fewer/smaller services if memory is tight. The default port range `3001..3999` limits concurrent services to `min(MAX_SERVICES, PORT_END - PORT_START + 1)`.
+- **PostgreSQL free tier**: Render's free Postgres plan is time-limited (check Render's current limits) and must be renewed or upgraded when Render requires it. If the database expires or is deleted, boot/auth fails until `DATABASE_URL` points at a working PostgreSQL database and the user account is re-seeded (`BOOTSTRAP_EMAIL`/`BOOTSTRAP_PASSWORD` or `npm run user:add`). The free database has storage/availability limits and is sized for users + sessions only (tiny tables). Connection pool is `max: 3` with 10s connect/idle timeouts; `sslmode=require` in `DATABASE_URL` enables TLS with `rejectUnauthorized: false`. Database outage prevents logins/session checks and fails boot (`auth.init()` / schema creation).
 - **Cold-start rehydration is sequential**: services are restored one at a time, each downloading its release and waiting for health. Boot time grows with service count and download size (`DOWNLOAD_TIMEOUT_MS` default 180s, `HEALTH_TIMEOUT_MS` default 30s per service).
-- **eget asset selection**: `asset` is passed as `--asset=<value>` (a substring/filename pattern matched by eget, with `--file=* --all --quiet`); `source` uses `--source` for the repository archive. Source archives with one top-level directory are flattened into the service directory.
+- **eget asset selection**: `asset` is passed as `--asset=<value>` (a substring/filename pattern matched by eget, with `--file=* --all --quiet`); `source` uses `--source` for the repository archive. Source archives with one top-level directory are flattened into the release directory.
 - **Health check**: any HTTP response with status `< 500` at `GET /` counts as healthy (including 404). Services must bind `127.0.0.1:$PORT` (or `process.env.HOST`).
 - **Logs**: service stdout/stderr are prefixed with `[svc:<slug>]` and written to the process log; the last 12 lines per service are kept in memory for health-failure diagnostics. There is no persistent log storage.
 - **Gist single-instance assumption**: the gist store does an unconditional GET/PATCH with no ETag/locking. Run only one ZLambda instance per `GIST_ID`; concurrent instances would overwrite each other's state.
-- **Admin secret alphabet**: the admin auth guard embeds `Bearer <ADMIN_SECRET>` in a Caddy header matcher, where `*` and `?` act as wildcards. `loadConfig` therefore rejects secrets outside the safe glob-free alphabet `[A-Za-z0-9._~+/=-]` (letters, digits, `. _ ~ + / = -`; no spaces, `*`, `?`, or non-ASCII). Hex, base64url, and Render's generated values are accepted.
-- **State contents**: service `env` values are stored in the state file/gist in plain text (needed to restart services). The file backend writes mode `0600`; the gist must remain private.
-- **Render Free spin-down**: the public URL sleeps when idle; the first request after sleep waits for cold start and rehydration. Caddy terminates HTTP only; Render terminates TLS and forwards to `$PORT`. Set `PUBLIC_URL` (or rely on `RENDER_EXTERNAL_URL`) to the `https://` URL so OAuth issuer/metadata use the public origin.
+- **State contents**: service `env` values are stored in the state file/gist in plain text (needed to restart services). The file backend writes mode `0600`; the gist must remain private. User passwords are stored only as scrypt hashes in PostgreSQL, never in state files.
+- **Render Free spin-down**: the public URL sleeps when idle; the first request after sleep waits for cold start and rehydration. Caddy terminates HTTP only; Render terminates TLS and forwards to `$PORT`. Set `PUBLIC_URL` (or rely on `RENDER_EXTERNAL_URL`) to the `https://` URL so OAuth issuer/metadata, same-origin checks, and `Secure` cookies use the public origin.
 - **Admin deploy is synchronous**: `POST /_admin/deploy` holds the HTTP request open while downloading, starting, and health-checking. MCP `deploy_service` is asynchronous by design.
 
 ## Local development
 
-Requirements: Node.js >= 20, bash/curl/tar (only needed to fetch binaries).
+Requirements: Node.js >= 20, PostgreSQL reachable via `DATABASE_URL`, bash/curl/tar (only needed to fetch Caddy/eget binaries).
 
 ```bash
-# 1. Download vendored caddy + eget into ./bin
+# 1. Install dependencies (pg)
+npm install
+
+# 2. Download vendored caddy + eget into ./bin
 npm run build
 
-# 2. Create an env file (file backend needs no GitHub token)
+# 3. Start a local PostgreSQL (example) and create a database
+#    docker run --rm -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=zlambda -p 5432:5432 postgres:16
+
+# 4. Create an env file (file backend keeps service state local)
 cat > .env <<'EOF'
 PORT=10000
 CONTROL_PORT=9000
 CADDY_ADMIN_PORT=2019
-ADMIN_SECRET=local-admin-secret-0123456789
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/zlambda
 OAUTH_SECRET=local-oauth-secret-0123456789
 PUBLIC_URL=http://127.0.0.1:10000
 STATE_BACKEND=file
 STATE_DIR=/tmp/zlambda
 SERVICES_DIR=/tmp/services
+BOOTSTRAP_EMAIL=admin@example.com
+BOOTSTRAP_PASSWORD=change-me-now
 EOF
 
-# 3. Start (Node 20+ --env-file; otherwise export vars from .env)
+# 5. Start (Node 20+ --env-file; otherwise export vars from .env)
 node --env-file=.env src/index.js
 
-# Open http://127.0.0.1:10000 and login with ADMIN_SECRET
+# Open http://127.0.0.1:10000 and log in with the bootstrap email/password
 # MCP endpoint: http://127.0.0.1:10000/mcp
+# curl POST/DELETE locally: add -H "Origin: http://127.0.0.1:10000"
 
-# Run all tests (unit + MCP + OAuth + gist + real-Caddy e2e)
+# Add another user later
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/zlambda \
+  npm run user:add -- someone@example.com 'another-password-123'
+
+# Run all tests (unit + auth + MCP + OAuth + gist + real-Caddy e2e)
 npm test
 
 # Syntax check
 node --check src/index.js
 ```
 
-For gist state locally set `STATE_BACKEND=gist`, `GITHUB_TOKEN=...`, and optionally `GIST_ID=...`. If `bin/caddy` is absent, the e2e test is skipped automatically; the rest still runs. `node --test test/oauth.test.js` etc. run individual suites.
+For gist state locally set `STATE_BACKEND=gist`, `GITHUB_TOKEN=...`, and optionally `GIST_ID=...`. Tests use the in-memory user store and a dummy `DATABASE_URL`; no PostgreSQL instance is required for `npm test`. If `bin/caddy` is absent, the e2e test is skipped automatically; the rest still runs. `node --test test/auth.test.js` etc. run individual suites.
 
 ## Environment variables
 
@@ -285,16 +356,19 @@ For gist state locally set `STATE_BACKEND=gist`, `GITHUB_TOKEN=...`, and optiona
 | `PORT` | `10000` | Public Caddy listener port (Render sets this). |
 | `CONTROL_PORT` | `9000` | Node control server port on `127.0.0.1` (never public). |
 | `CADDY_ADMIN_PORT` | `2019` | Caddy admin API port on `127.0.0.1`. |
-| `ADMIN_SECRET` | — (required) | Admin password/Bearer token, min 16 chars. Use hex/alphanumeric. |
-| `OAUTH_SECRET` | derived from `ADMIN_SECRET` via HMAC-SHA256 | OAuth HMAC signing key. Set explicitly to decouple rotation. |
-| `PUBLIC_URL` | `RENDER_EXTERNAL_URL` or `http://127.0.0.1:${PORT}` | Public origin (no trailing slash) used for OAuth issuer/resource metadata. |
+| `DATABASE_URL` | — (required) | PostgreSQL connection string (`postgres://` or `postgresql://`); auto-wired from `zlambda-db` in `render.yaml`. |
+| `OAUTH_SECRET` | — (required) | OAuth HMAC signing key, at least 16 characters (`generateValue: true` in Blueprint). |
+| `BOOTSTRAP_EMAIL` | empty | Initial user email; must be set together with `BOOTSTRAP_PASSWORD`. Inserted only if the email does not exist. |
+| `BOOTSTRAP_PASSWORD` | empty | Initial user password, 8–256 characters; must be set together with `BOOTSTRAP_EMAIL`. Never overwrites an existing user. |
+| `SESSION_TTL_MS` | `604800000` (7 days) | Session cookie and `sessions.expires_at` lifetime in milliseconds. Cookie name is `zsession`. |
+| `PUBLIC_URL` | `RENDER_EXTERNAL_URL` or `http://127.0.0.1:${PORT}` | Public origin (no trailing slash) used for OAuth issuer/resource metadata, same-origin checks, and `Secure` cookies. |
 | `GITHUB_TOKEN` | empty | Classic PAT with `gist` + `repo`/`public_repo`; required when `STATE_BACKEND=gist`. Also passed to `eget` for private repos. |
 | `GIST_ID` | empty | State gist id; auto-discovered/created when empty. |
 | `GIST_FILENAME` | `zlambda-state.json` | File name inside the gist. |
 | `STATE_BACKEND` | `gist` | `gist` or `file`. |
 | `STATE_DIR` | `/tmp/zlambda` | Directory for Caddy runtime files and default state file. |
 | `STATE_FILE` | `${STATE_DIR}/state.json` | File state path (file backend). |
-| `SERVICES_DIR` | `/tmp/services` | Root for per-service release dirs (`<slug>/releases/<uuid>`). |
+| `SERVICES_DIR` | `/tmp/services` | Service release directories (`<slug>/releases/<uuid>`). |
 | `PORT_START` | `3001` | First service port. |
 | `PORT_END` | `3999` | Last service port (must be > `PORT_START`). |
 | `MAX_SERVICES` | `8` | Max concurrently deployed services (1–1000). |

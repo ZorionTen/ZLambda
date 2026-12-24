@@ -1,6 +1,5 @@
 /* ZLAMBDA Admin Console — vanilla ES module, zero dependencies, strict monochrome UI. */
 
-const SECRET_KEY = 'zlambda_admin_secret';
 const POLL_MS = 5000;
 const CONFIRM_MS = 5000;
 const DASH = '—';
@@ -12,33 +11,8 @@ const app = document.getElementById('app');
 if (!app) throw new Error('ZLAMBDA: missing #app root element');
 
 /* ------------------------------------------------------------------ */
-/* Auth storage + API                                                  */
+/* Session cookie API                                                  */
 /* ------------------------------------------------------------------ */
-
-function readSecret() {
-  try {
-    return sessionStorage.getItem(SECRET_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-function writeSecret(value) {
-  try {
-    sessionStorage.setItem(SECRET_KEY, value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function wipeSecret() {
-  try {
-    sessionStorage.removeItem(SECRET_KEY);
-  } catch {
-    /* storage unavailable */
-  }
-}
 
 class AuthError extends Error {
   constructor(message = 'unauthorized') {
@@ -47,14 +21,18 @@ class AuthError extends Error {
   }
 }
 
-async function api(path, { method = 'GET', body, secret } = {}) {
-  const token = secret !== undefined ? secret : readSecret();
-  if (!token) throw new AuthError('unauthorized');
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    Accept: 'application/json',
-  };
-  const init = { method, headers, cache: 'no-store', credentials: 'omit', redirect: 'error' };
+class ApiError extends Error {
+  constructor(message, code = '', status = 0) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+async function api(path, { method = 'GET', body } = {}) {
+  const headers = { Accept: 'application/json' };
+  const init = { method, headers, cache: 'no-store', credentials: 'same-origin', redirect: 'error' };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -79,10 +57,13 @@ async function api(path, { method = 'GET', body, secret } = {}) {
       data = null;
     }
   }
-  if (res.status === 401) throw new AuthError('unauthorized');
+  const code = data && typeof data.error === 'string' ? data.error : '';
+  if (res.status === 401) throw new AuthError(code || 'unauthorized');
   if (!res.ok) {
-    const message = data && typeof data.error === 'string' && data.error ? data.error : `HTTP ${res.status}`;
-    throw new Error(message);
+    const message = code
+      || (data && typeof data.message === 'string' && data.message ? data.message : '')
+      || `HTTP ${res.status}`;
+    throw new ApiError(message, code, res.status);
   }
   if (data === null || typeof data !== 'object') throw new Error('INVALID RESPONSE FROM SERVER');
   return data;
@@ -252,7 +233,6 @@ function teardownView() {
 /* ------------------------------------------------------------------ */
 
 function showLogin(message = '') {
-  wipeSecret();
   authGen += 1;
   teardownView();
   shell = null;
@@ -260,29 +240,56 @@ function showLogin(message = '') {
   app.replaceChildren(buildLoginView(message));
 }
 
+function loginErrorMessage(err) {
+  if (err instanceof AuthError) return 'ACCESS DENIED — INVALID EMAIL OR PASSWORD';
+  const code = err && typeof err.code === 'string' ? err.code : '';
+  const message = err && err.message ? String(err.message) : 'UNKNOWN ERROR';
+  if (code === 'too_many_attempts' || (err && err.status === 429) || /too many/i.test(message)) {
+    return 'TOO MANY ATTEMPTS — TRY AGAIN LATER';
+  }
+  return `LOGIN FAILED: ${message}`;
+}
+
 function buildLoginView(message) {
   const errorBox = el('div', { class: 'alert alert-error', id: 'login-error', role: 'alert' });
   if (message) errorBox.textContent = message;
 
-  const input = el('input', {
-    id: 'login-secret',
-    name: 'secret',
-    type: 'password',
+  const emailInput = el('input', {
+    id: 'login-email',
+    name: 'email',
+    type: 'email',
     class: 'input',
-    autocomplete: 'off',
-    autocapitalize: 'off',
+    autocomplete: 'username',
+    inputmode: 'email',
+    autocapitalize: 'none',
     spellcheck: 'false',
+    placeholder: 'you@example.com',
+    maxlength: '254',
     required: true,
     'aria-describedby': 'login-help',
   });
 
-  const submit = el('button', { type: 'submit', class: 'btn btn-primary btn-block', id: 'login-submit' }, 'UNLOCK');
+  const passwordInput = el('input', {
+    id: 'login-password',
+    name: 'password',
+    type: 'password',
+    class: 'input',
+    autocomplete: 'current-password',
+    required: true,
+  });
 
-  const form = el('form', { id: 'login-form', class: 'login-form', novalidate: true, autocomplete: 'off' },
+  const controls = [emailInput, passwordInput];
+  const submit = el('button', { type: 'submit', class: 'btn btn-primary btn-block', id: 'login-submit' }, 'SIGN IN');
+
+  const form = el('form', { id: 'login-form', class: 'login-form', novalidate: true },
     el('div', { class: 'field' },
-      el('label', { for: 'login-secret' }, 'ADMIN SECRET'),
-      input,
-      el('p', { class: 'help', id: 'login-help' }, 'KEPT IN SESSION STORAGE ONLY — NEVER IN THE URL.'),
+      el('label', { for: 'login-email' }, 'EMAIL'),
+      emailInput,
+      el('p', { class: 'help', id: 'login-help' }, 'USE YOUR ZLAMBDA ACCOUNT — THE SESSION COOKIE IS HTTPONLY.'),
+    ),
+    el('div', { class: 'field' },
+      el('label', { for: 'login-password' }, 'PASSWORD'),
+      passwordInput,
     ),
     errorBox,
     submit,
@@ -291,42 +298,41 @@ function buildLoginView(message) {
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (form.dataset.busy === '1') return;
-    const secret = input.value;
-    if (!secret) {
-      errorBox.textContent = 'ACCESS DENIED — INVALID ADMIN SECRET';
-      input.focus();
+    errorBox.textContent = '';
+    const email = emailInput.value.trim();
+    const password = passwordInput.value;
+    if (!email) {
+      errorBox.textContent = 'EMAIL IS REQUIRED';
+      emailInput.focus();
+      return;
+    }
+    if (!password) {
+      errorBox.textContent = 'PASSWORD IS REQUIRED';
+      passwordInput.focus();
       return;
     }
     form.dataset.busy = '1';
-    input.disabled = true;
+    for (const control of controls) control.disabled = true;
     submit.disabled = true;
-    submit.textContent = 'CHECKING…';
-    errorBox.textContent = '';
-    let failed = false;
+    submit.textContent = 'SIGNING IN…';
     try {
-      await api('/_admin/health', { secret });
+      await api('/auth/login', { method: 'POST', body: { email, password } });
       if (!form.isConnected) return;
-      if (!writeSecret(secret)) {
-        failed = true;
-        errorBox.textContent = 'LOGIN FAILED: SESSION STORAGE UNAVAILABLE';
-      } else {
-        enterApp();
-        return;
-      }
+      passwordInput.value = '';
+      enterApp();
+      return;
     } catch (err) {
       if (!form.isConnected) return;
-      failed = true;
-      errorBox.textContent = err instanceof AuthError
-        ? 'ACCESS DENIED — INVALID ADMIN SECRET'
-        : `LOGIN FAILED: ${err && err.message ? err.message : 'UNKNOWN ERROR'}`;
+      errorBox.textContent = loginErrorMessage(err);
     }
-    if (failed) {
-      form.dataset.busy = '0';
-      input.disabled = false;
-      submit.disabled = false;
-      submit.textContent = 'UNLOCK';
-      input.focus();
-      input.select();
+    form.dataset.busy = '0';
+    for (const control of controls) control.disabled = false;
+    submit.disabled = false;
+    submit.textContent = 'SIGN IN';
+    if (!emailInput.value.trim()) emailInput.focus();
+    else {
+      passwordInput.focus();
+      passwordInput.select();
     }
   });
 
@@ -337,7 +343,7 @@ function buildLoginView(message) {
     ),
     el('section', { class: 'panel login-panel', 'aria-labelledby': 'login-title' },
       el('h1', { id: 'login-title' }, 'LOGIN'),
-      el('p', { class: 'login-sub' }, 'ENTER ADMIN SECRET TO ACCESS THE CONSOLE.'),
+      el('p', { class: 'login-sub' }, 'SIGN IN WITH YOUR ACCOUNT.'),
       form,
     ),
     el('p', { class: 'login-foot' }, 'ZLAMBDA // DYNAMIC RELEASE GATEWAY · MCP: /mcp'),
@@ -347,19 +353,13 @@ function buildLoginView(message) {
 }
 
 async function boot() {
-  const secret = readSecret();
-  if (!secret) {
-    showLogin('');
-    return;
-  }
   app.replaceChildren(el('div', { class: 'boot-screen' }, 'CHECKING SESSION…'));
   try {
-    await api('/_admin/health', { secret });
+    await api('/auth/me');
     enterApp();
   } catch (err) {
-    showLogin(err instanceof AuthError
-      ? 'ACCESS DENIED — INVALID ADMIN SECRET'
-      : `SESSION CHECK FAILED: ${err && err.message ? err.message : 'UNKNOWN ERROR'}`);
+    if (err instanceof AuthError) showLogin('');
+    else showLogin(`SESSION CHECK FAILED: ${err && err.message ? err.message : 'UNKNOWN ERROR'}`);
   }
 }
 
@@ -385,7 +385,21 @@ function buildShell() {
   const dashLink = el('a', { class: 'nav-tab', href: '#/dashboard', 'data-view': 'dashboard' }, 'DASHBOARD');
   const servicesLink = el('a', { class: 'nav-tab', href: '#/services', 'data-view': 'services' }, 'MANAGE SERVICES');
   const logoutBtn = el('button', { type: 'button', class: 'btn btn-light', id: 'logout-btn' }, 'LOGOUT');
-  logoutBtn.addEventListener('click', () => showLogin(''));
+  logoutBtn.addEventListener('click', async () => {
+    if (logoutBtn.dataset.busy === '1') return;
+    logoutBtn.dataset.busy = '1';
+    logoutBtn.disabled = true;
+    logoutBtn.textContent = 'LOGGING OUT…';
+    try {
+      await api('/auth/logout', { method: 'POST' });
+    } catch {
+      /* still clear the UI and return to the login screen */
+    }
+    logoutBtn.disabled = false;
+    logoutBtn.textContent = 'LOGOUT';
+    delete logoutBtn.dataset.busy;
+    showLogin('');
+  });
 
   const header = el('header', { class: 'site-header' },
     el('div', { class: 'header-inner' },
@@ -434,7 +448,7 @@ function syncNav(view) {
 }
 
 function renderRoute() {
-  if (!shell || !readSecret()) return;
+  if (!shell) return;
   let view = hashView(location.hash);
   if (!view) {
     view = 'dashboard';
@@ -458,7 +472,7 @@ function renderRoute() {
 }
 
 function sessionExpired() {
-  showLogin('SESSION EXPIRED — ENTER ADMIN SECRET AGAIN');
+  showLogin('SESSION EXPIRED — SIGN IN AGAIN');
 }
 
 /* ------------------------------------------------------------------ */
@@ -1228,7 +1242,7 @@ async function deleteService(st, route, delBtn, editBtn) {
 /* ------------------------------------------------------------------ */
 
 window.addEventListener('hashchange', () => {
-  if (shell && readSecret()) renderRoute();
+  if (shell) renderRoute();
 });
 
 boot();

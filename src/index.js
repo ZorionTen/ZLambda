@@ -3,6 +3,7 @@ import { CaddyClient, writeInitialConfig, spawnCaddy, stopCaddy } from './caddy.
 import { createStateStore } from './state/index.js';
 import { ServiceManager } from './service-manager.js';
 import { startControlServer } from './control-server.js';
+import { AuthService, PostgresUserStore } from './auth.js';
 
 async function main() {
   const logger = console;
@@ -18,6 +19,7 @@ async function main() {
   let caddyProc = null;
   let manager = null;
   let control = null;
+  let auth = null;
   let shuttingDown = false;
   let booting = true;
 
@@ -35,6 +37,11 @@ async function main() {
       if (manager) await manager.shutdown();
     } catch (err) {
       logger.warn?.(`[zlambda] service manager shutdown error: ${err?.message || err}`);
+    }
+    try {
+      if (auth) await auth.close();
+    } catch (err) {
+      logger.warn?.(`[zlambda] auth close error: ${err?.message || err}`);
     }
     try {
       await stopCaddy(caddyProc, { timeoutMs: 5000, logger });
@@ -65,14 +72,30 @@ async function main() {
 
     const caddy = new CaddyClient({
       baseUrl: config.caddyAdminUrl,
-      adminSecret: config.adminSecret,
       controlPort: config.controlPort,
     });
     await caddy.waitReady(config.caddyReadyTimeoutMs);
 
+    auth = new AuthService({
+      store: new PostgresUserStore({ connectionString: config.databaseUrl, logger }),
+      logger,
+    });
+    await auth.init();
+    if (config.bootstrapEmail && config.bootstrapPassword) {
+      const seeded = await auth.seedUser({
+        email: config.bootstrapEmail,
+        password: config.bootstrapPassword,
+      });
+      if (seeded.created) {
+        logger.log?.(`[auth] Seeded bootstrap user ${seeded.user.email}`);
+      } else {
+        logger.log?.('[auth] Bootstrap user already exists');
+      }
+    }
+
     const store = createStateStore(config, { logger });
     manager = new ServiceManager({ config, caddy, store, logger });
-    control = await startControlServer({ config, manager, logger });
+    control = await startControlServer({ config, manager, auth, logger });
     await caddy.ensureControlRoutes();
 
     logger.log?.(`[zlambda] Control plane listening on http://${config.controlHost}:${config.controlPort}`);

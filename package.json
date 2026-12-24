@@ -10,7 +10,11 @@
   "scripts": {
     "start": "node src/index.js",
     "build": "bash scripts/build.sh",
-    "test": "node --test --test-concurrency=1"
+    "test": "node --test --test-concurrency=1",
+    "user:add": "node scripts/add-user.js"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
   },
   "license": "MIT"
 }

@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import path from 'node:path';
 import { loadConfig, ROOT_DIR } from '../src/config.js';
 
-const SECRET = 'test-admin-secret-1234567890';
+const OAUTH_SECRET = 'test-oauth-secret-1234567890';
+const DATABASE_URL = 'postgres://user:pass@localhost:5432/test';
 const fileEnv = (overrides = {}) => ({
   STATE_BACKEND: 'file',
-  ADMIN_SECRET: SECRET,
+  DATABASE_URL,
+  OAUTH_SECRET,
   ...overrides,
 });
 
@@ -21,7 +22,13 @@ test('loadConfig returns documented defaults for file backend', () => {
   assert.equal(config.caddyAdminHost, '127.0.0.1');
   assert.equal(config.caddyAdminPort, 2019);
   assert.equal(config.caddyAdminUrl, 'http://127.0.0.1:2019');
-  assert.equal(config.adminSecret, SECRET);
+  assert.equal(config.databaseUrl, DATABASE_URL);
+  assert.equal(config.oauthSecret, OAUTH_SECRET);
+  assert.equal(config.bootstrapEmail, '');
+  assert.equal(config.bootstrapPassword, '');
+  assert.equal(config.sessionCookieName, 'zsession');
+  assert.equal(config.sessionTtlMs, 7 * 24 * 60 * 60 * 1000);
+  assert.equal('adminSecret' in config, false);
   assert.equal(config.publicUrl, 'http://127.0.0.1:10000');
   assert.equal(config.githubToken, '');
   assert.equal(config.gistId, '');
@@ -43,36 +50,98 @@ test('loadConfig returns documented defaults for file backend', () => {
   assert.equal(config.caddyReadyTimeoutMs, 15000);
   assert.equal(config.restartBaseDelayMs, 500);
   assert.equal(config.restartMaxDelayMs, 30000);
-  assert.equal(typeof config.oauthSecret, 'string');
-  assert.ok(config.oauthSecret.length > 20);
 });
 
-test('loadConfig derives oauthSecret deterministically from adminSecret', () => {
-  const expected = crypto.createHmac('sha256', SECRET).update('zlambda-oauth-v1').digest('base64url');
-  const a = loadConfig(fileEnv());
-  const b = loadConfig(fileEnv());
-  assert.equal(a.oauthSecret, expected);
-  assert.equal(b.oauthSecret, expected);
-  const other = loadConfig(fileEnv({ ADMIN_SECRET: 'another-admin-secret-0000' }));
-  assert.notEqual(other.oauthSecret, expected);
-  assert.equal(loadConfig(fileEnv({ OAUTH_SECRET: 'explicit-oauth-secret' })).oauthSecret, 'explicit-oauth-secret');
+test('loadConfig requires a PostgreSQL DATABASE_URL', () => {
+  assert.throws(() => loadConfig({ STATE_BACKEND: 'file', OAUTH_SECRET }), /DATABASE_URL is required \(PostgreSQL connection string\)/);
+  for (const bad of ['', '   ', 'mysql://user:pass@localhost/db', 'http://localhost:5432', 'postgres:/x', null, 123]) {
+    assert.throws(
+      () => loadConfig({ STATE_BACKEND: 'file', OAUTH_SECRET, DATABASE_URL: bad }),
+      /DATABASE_URL is required \(PostgreSQL connection string\)/,
+      `DATABASE_URL=${JSON.stringify(bad)}`,
+    );
+  }
+  assert.doesNotThrow(() => loadConfig(fileEnv()));
+  assert.equal(loadConfig(fileEnv({ DATABASE_URL: 'postgresql://u:p@h:5432/db' })).databaseUrl, 'postgresql://u:p@h:5432/db');
+  assert.equal(loadConfig(fileEnv({ DATABASE_URL: '  postgres://u:p@h/db  ' })).databaseUrl, 'postgres://u:p@h/db');
 });
 
-test('loadConfig requires a strong ADMIN_SECRET', () => {
-  assert.throws(() => loadConfig({ STATE_BACKEND: 'file' }), /ADMIN_SECRET/);
-  assert.throws(() => loadConfig({ STATE_BACKEND: 'file', ADMIN_SECRET: '' }), /ADMIN_SECRET/);
-  assert.throws(() => loadConfig({ STATE_BACKEND: 'file', ADMIN_SECRET: 'short' }), /ADMIN_SECRET/);
-  assert.throws(() => loadConfig({ STATE_BACKEND: 'file', ADMIN_SECRET: 'x'.repeat(15) }), /ADMIN_SECRET/);
-  assert.doesNotThrow(() => loadConfig({ STATE_BACKEND: 'file', ADMIN_SECRET: 'x'.repeat(16) }));
-  for (const bad of ['a'.repeat(15) + '*', 'a'.repeat(15) + '?', 'a'.repeat(15) + ' ', 'a'.repeat(15) + '\n', 'é'.repeat(16)]) {
-    assert.throws(() => loadConfig({ STATE_BACKEND: 'file', ADMIN_SECRET: bad }), /ADMIN_SECRET/, JSON.stringify(bad));
+test('loadConfig requires OAUTH_SECRET with at least 16 characters', () => {
+  assert.throws(
+    () => loadConfig({ STATE_BACKEND: 'file', DATABASE_URL }),
+    /OAUTH_SECRET is required and must be at least 16 characters long/,
+  );
+  for (const bad of ['', 'short', 'x'.repeat(15), null, 12345]) {
+    assert.throws(
+      () => loadConfig({ STATE_BACKEND: 'file', DATABASE_URL, OAUTH_SECRET: bad }),
+      /OAUTH_SECRET is required and must be at least 16 characters long/,
+      `OAUTH_SECRET=${JSON.stringify(bad)}`,
+    );
+  }
+  assert.doesNotThrow(() => loadConfig(fileEnv({ OAUTH_SECRET: 'x'.repeat(16) })));
+  assert.equal(loadConfig(fileEnv({ OAUTH_SECRET: 'x'.repeat(16) })).oauthSecret, 'x'.repeat(16));
+});
+
+test('loadConfig validates BOOTSTRAP_EMAIL and BOOTSTRAP_PASSWORD pairs', () => {
+  const none = loadConfig(fileEnv());
+  assert.equal(none.bootstrapEmail, '');
+  assert.equal(none.bootstrapPassword, '');
+
+  const both = loadConfig(fileEnv({
+    BOOTSTRAP_EMAIL: '  Admin@Example.com  ',
+    BOOTSTRAP_PASSWORD: 'change-me-now',
+  }));
+  assert.equal(both.bootstrapEmail, 'Admin@Example.com');
+  assert.equal(both.bootstrapPassword, 'change-me-now');
+
+  for (const env of [
+    { BOOTSTRAP_EMAIL: 'admin@example.com' },
+    { BOOTSTRAP_PASSWORD: 'change-me-now' },
+    { BOOTSTRAP_EMAIL: 'admin@example.com', BOOTSTRAP_PASSWORD: '' },
+    { BOOTSTRAP_EMAIL: '   ', BOOTSTRAP_PASSWORD: 'change-me-now' },
+  ]) {
+    assert.throws(
+      () => loadConfig(fileEnv(env)),
+      /BOOTSTRAP_EMAIL and BOOTSTRAP_PASSWORD must be set together/,
+      JSON.stringify(env),
+    );
+  }
+
+  for (const email of ['not-an-email', 'a@b', 'a b@example.com', `${'a'.repeat(250)}@example.com`]) {
+    assert.throws(
+      () => loadConfig(fileEnv({ BOOTSTRAP_EMAIL: email, BOOTSTRAP_PASSWORD: 'change-me-now' })),
+      /Invalid BOOTSTRAP_EMAIL/,
+      email,
+    );
+  }
+  for (const password of ['short', 'x'.repeat(257)]) {
+    assert.throws(
+      () => loadConfig(fileEnv({ BOOTSTRAP_EMAIL: 'admin@example.com', BOOTSTRAP_PASSWORD: password })),
+      /Invalid BOOTSTRAP_PASSWORD/,
+      `password length ${password.length}`,
+    );
+  }
+  assert.doesNotThrow(() => loadConfig(fileEnv({
+    BOOTSTRAP_EMAIL: 'admin@example.com',
+    BOOTSTRAP_PASSWORD: 'x'.repeat(8),
+  })));
+  assert.doesNotThrow(() => loadConfig(fileEnv({
+    BOOTSTRAP_EMAIL: 'admin@example.com',
+    BOOTSTRAP_PASSWORD: 'x'.repeat(256),
+  })));
+});
+
+test('loadConfig parses SESSION_TTL_MS', () => {
+  assert.equal(loadConfig(fileEnv({ SESSION_TTL_MS: '3600000' })).sessionTtlMs, 3600000);
+  for (const bad of ['abc', '0', '-5', '1.5', '']) {
+    assert.throws(() => loadConfig(fileEnv({ SESSION_TTL_MS: bad })), /Invalid SESSION_TTL_MS/);
   }
 });
 
 test('loadConfig defaults to gist backend and requires GITHUB_TOKEN there', () => {
-  assert.throws(() => loadConfig({ ADMIN_SECRET: SECRET }), /GITHUB_TOKEN/);
-  assert.throws(() => loadConfig({ ADMIN_SECRET: SECRET, STATE_BACKEND: 'gist' }), /GITHUB_TOKEN/);
-  const config = loadConfig({ ADMIN_SECRET: SECRET, GITHUB_TOKEN: 'ghp_example' });
+  assert.throws(() => loadConfig({ DATABASE_URL, OAUTH_SECRET }), /GITHUB_TOKEN/);
+  assert.throws(() => loadConfig({ DATABASE_URL, OAUTH_SECRET, STATE_BACKEND: 'gist' }), /GITHUB_TOKEN/);
+  const config = loadConfig({ DATABASE_URL, OAUTH_SECRET, GITHUB_TOKEN: 'ghp_example' });
   assert.equal(config.stateBackend, 'gist');
   assert.equal(config.githubToken, 'ghp_example');
   assert.equal(loadConfig({ ...fileEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_ID: 'abc123', GIST_FILENAME: 'x.json' }).gistId, 'abc123');

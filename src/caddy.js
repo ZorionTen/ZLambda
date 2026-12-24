@@ -168,9 +168,8 @@ export function buildServiceRoute(route, port, upstreamHost = '127.0.0.1') {
 const ROUTES_API = '/config/apps/http/servers/zlambda/routes';
 
 export class CaddyClient {
-  constructor({ baseUrl, adminSecret, controlPort = 9000 }) {
+  constructor({ baseUrl, controlPort = 9000 }) {
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
-    this.adminSecret = adminSecret;
     this.controlPort = controlPort;
   }
 
@@ -217,30 +216,6 @@ export class CaddyClient {
     throw new Error(`Caddy admin API not ready after ${timeoutMs}ms: ${lastError?.message || 'unknown error'}`);
   }
 
-  _authGuardRoute() {
-    return {
-      '@id': 'zlambda-admin-auth',
-      match: [
-        {
-          path: ['/_admin', '/_admin/*'],
-          not: [{ header: { Authorization: [`Bearer ${this.adminSecret}`] } }],
-        },
-      ],
-      handle: [
-        {
-          handler: 'static_response',
-          status_code: 401,
-          headers: {
-            'WWW-Authenticate': ['Bearer'],
-            'Content-Type': ['application/json'],
-          },
-          body: '{"error":"unauthorized"}\n',
-        },
-      ],
-      terminal: true,
-    };
-  }
-
   _adminProxyRoute() {
     return {
       '@id': 'zlambda-admin',
@@ -258,7 +233,7 @@ export class CaddyClient {
   _publicProxyRoute() {
     return {
       '@id': 'zlambda-public',
-      match: [{ path: ['/', '/ui', '/ui/*', '/mcp', '/oauth/*', '/.well-known/*'] }],
+      match: [{ path: ['/', '/ui', '/ui/*', '/auth/*', '/mcp', '/oauth/*', '/.well-known/*'] }],
       handle: [
         {
           handler: 'reverse_proxy',
@@ -274,10 +249,9 @@ export class CaddyClient {
     const controlIds = new Set(['zlambda-admin-auth', 'zlambda-admin', 'zlambda-public']);
     const list = Array.isArray(existing) ? existing : [];
     const others = list.filter((r) => !(r && typeof r === 'object' && controlIds.has(r['@id'])));
-    // One atomic PATCH replaces the whole route array in a single config load:
-    // no window where the admin guard or proxy routes are missing.
+    // One atomic PATCH replaces the whole route array in a single config load.
+    // Legacy zlambda-admin-auth (Caddy-level Bearer guard) is dropped; Node enforces sessions.
     await this.setRoutes([
-      this._authGuardRoute(),
       this._adminProxyRoute(),
       this._publicProxyRoute(),
       ...others,

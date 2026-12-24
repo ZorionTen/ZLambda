@@ -1,11 +1,12 @@
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const DEFAULT_STATE_DIR = '/tmp/zlambda';
 const DEFAULT_SERVICES_DIR = '/tmp/services';
+const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function parsePositiveInt(name, raw, defaultValue, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
   if (raw === undefined) return defaultValue;
@@ -54,15 +55,32 @@ export function loadConfig(env = process.env) {
   const controlHost = '127.0.0.1';
   const caddyAdminHost = '127.0.0.1';
 
-  const adminSecret = env.ADMIN_SECRET;
-  if (typeof adminSecret !== 'string' || adminSecret.length < 16) {
-    throw new Error('ADMIN_SECRET is required and must be at least 16 characters long');
+  const databaseUrl = typeof env.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';
+  if (!/^postgres(?:ql)?:\/\//.test(databaseUrl)) {
+    throw new Error('DATABASE_URL is required (PostgreSQL connection string)');
   }
-  // The secret is embedded in a Caddy header matcher (where '*' and '?' are wildcards)
-  // and sent as an HTTP Bearer token. Restrict it to a safe, glob-free ASCII alphabet.
-  if (!/^[A-Za-z0-9._~+/=-]{16,}$/.test(adminSecret)) {
-    throw new Error('ADMIN_SECRET must be at least 16 characters and contain only letters, digits, and . _ ~ + / = - (no spaces, *, ?, or wildcards)');
+
+  const oauthSecret = env.OAUTH_SECRET;
+  if (typeof oauthSecret !== 'string' || oauthSecret.length < 16) {
+    throw new Error('OAUTH_SECRET is required and must be at least 16 characters long');
   }
+
+  const bootstrapEmail = typeof env.BOOTSTRAP_EMAIL === 'string' ? env.BOOTSTRAP_EMAIL.trim() : '';
+  const bootstrapPassword = typeof env.BOOTSTRAP_PASSWORD === 'string' ? env.BOOTSTRAP_PASSWORD : '';
+  if ((bootstrapEmail !== '') !== (bootstrapPassword !== '')) {
+    throw new Error('BOOTSTRAP_EMAIL and BOOTSTRAP_PASSWORD must be set together');
+  }
+  if (bootstrapEmail !== '') {
+    if (bootstrapEmail.length > 254 || !EMAIL_RE.test(bootstrapEmail)) {
+      throw new Error('Invalid BOOTSTRAP_EMAIL: expected an email address');
+    }
+    if (bootstrapPassword.length < 8 || bootstrapPassword.length > 256) {
+      throw new Error('Invalid BOOTSTRAP_PASSWORD: password must be between 8 and 256 characters');
+    }
+  }
+
+  const sessionCookieName = 'zsession';
+  const sessionTtlMs = parsePositiveInt('SESSION_TTL_MS', env.SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
 
   const stateBackend = env.STATE_BACKEND === undefined || env.STATE_BACKEND === '' ? 'gist' : env.STATE_BACKEND;
   if (stateBackend !== 'gist' && stateBackend !== 'file') {
@@ -110,10 +128,6 @@ export function loadConfig(env = process.env) {
 
   const publicUrl = parsePublicUrl(env.PUBLIC_URL || env.RENDER_EXTERNAL_URL || `http://127.0.0.1:${port}`);
 
-  const oauthSecret = typeof env.OAUTH_SECRET === 'string' && env.OAUTH_SECRET !== ''
-    ? env.OAUTH_SECRET
-    : crypto.createHmac('sha256', adminSecret).update('zlambda-oauth-v1').digest('base64url');
-
   return {
     rootDir: ROOT_DIR,
     port,
@@ -122,9 +136,13 @@ export function loadConfig(env = process.env) {
     caddyAdminHost,
     caddyAdminPort,
     caddyAdminUrl: `http://${caddyAdminHost}:${caddyAdminPort}`,
-    adminSecret,
+    databaseUrl,
     publicUrl,
     oauthSecret,
+    bootstrapEmail,
+    bootstrapPassword,
+    sessionCookieName,
+    sessionTtlMs,
     githubToken,
     gistId,
     gistFilename,

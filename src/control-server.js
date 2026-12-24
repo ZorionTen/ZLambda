@@ -1,15 +1,16 @@
 import http from 'node:http';
-import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from './errors.js';
 import { isPlainObject, normalizeRouteParam } from './validate.js';
 import { OAuthService, OAuthError } from './oauth.js';
 import { McpHandler } from './mcp.js';
+import { AuthService, PostgresUserStore } from './auth.js';
 
 const CSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const LIMIT_ADMIN_DEPLOY = 64 * 1024;
+const LIMIT_AUTH = 16 * 1024;
 const LIMIT_DCR = 16 * 1024;
 const LIMIT_TOKEN = 16 * 1024;
 const LIMIT_AUTHORIZE = 32 * 1024;
@@ -25,12 +26,6 @@ class HttpError extends Error {
     this.code = code;
     this.expose = true;
   }
-}
-
-function safeEqualStrings(a, b) {
-  const ha = crypto.createHash('sha256').update(String(a), 'utf8').digest();
-  const hb = crypto.createHash('sha256').update(String(b), 'utf8').digest();
-  return crypto.timingSafeEqual(ha, hb);
 }
 
 function readBody(req, limitBytes) {
@@ -88,6 +83,59 @@ function parseForm(text) {
   return result;
 }
 
+function parseCookies(req) {
+  const out = Object.create(null);
+  const header = req.headers.cookie;
+  if (typeof header !== 'string' || header === '') return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const name = part.slice(0, idx).trim();
+    if (name === '') continue;
+    let value = part.slice(idx + 1).trim();
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      // keep raw value
+    }
+    out[name] = value;
+  }
+  return out;
+}
+
+function originOf(value) {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+function isSameOrigin(req, config) {
+  const expected = originOf(config.publicUrl);
+  if (!expected) return false;
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin !== '') {
+    return originOf(origin) === expected;
+  }
+  let hasEvidence = false;
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (typeof secFetchSite === 'string' && secFetchSite !== '') {
+    hasEvidence = true;
+    const site = secFetchSite.trim().toLowerCase();
+    if (site !== 'same-origin' && site !== 'none') return false;
+  }
+  const referer = req.headers.referer;
+  if (typeof referer === 'string' && referer !== '') {
+    hasEvidence = true;
+    if (originOf(referer) !== expected) return false;
+  }
+  // Fail closed: without Origin, Referer, or Sec-Fetch-Site there is no evidence
+  // the request came from the same origin.
+  return hasEvidence;
+}
+
 function isPublicPath(pathname) {
   return pathname === '/mcp' || pathname.startsWith('/oauth/') || pathname.startsWith('/.well-known/');
 }
@@ -112,15 +160,27 @@ function sanitizeHeaderValue(value) {
   return String(value).replace(/[^\x20-\x7E]/g, '').replace(/["\\]/g, "'");
 }
 
-export function createControlServer({ config, manager, oauth, mcp, logger = console } = {}) {
+function clientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim() !== '') return xff.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+export function createControlServer({ config, manager, auth, oauth, mcp, logger = console } = {}) {
   if (!config) throw new Error('createControlServer requires config');
   if (!manager) throw new Error('createControlServer requires manager');
+  const authService = auth || new AuthService({
+    store: new PostgresUserStore({ connectionString: config.databaseUrl, logger }),
+    logger,
+  });
   const oauthService = oauth || new OAuthService({ config, logger });
   const mcpHandler = mcp || new McpHandler({ manager, logger });
   const log = (msg) => (logger.log || logger.info)?.call(logger, msg);
   const logError = (msg) => (logger.error || logger.log)?.call(logger, msg);
   const resourceMetadataUrl = `${config.publicUrl}/.well-known/oauth-protected-resource`;
   const uiDir = path.join(config.publicDir, 'ui');
+  const cookieName = config.sessionCookieName || 'zsession';
+  const secureCookie = String(config.publicUrl).startsWith('https://') ? '; Secure' : '';
 
   function baseHeaders(extra = {}) {
     return {
@@ -177,13 +237,14 @@ export function createControlServer({ config, manager, oauth, mcp, logger = cons
     return status;
   }
 
-  function sendRedirect(res, location, status = 302) {
+  function sendRedirect(res, location, status = 302, extraHeaders = {}) {
     res.writeHead(
       status,
       baseHeaders({
         Location: location,
         'Cache-Control': 'no-store',
         'Content-Length': 0,
+        ...extraHeaders,
       }),
     );
     res.end();
@@ -212,13 +273,103 @@ export function createControlServer({ config, manager, oauth, mcp, logger = cons
     });
   }
 
+  /* ---------------- sessions ---------------- */
+
+  function sessionTokenFromRequest(req) {
+    const cookies = parseCookies(req);
+    const token = cookies[cookieName];
+    return typeof token === 'string' && token !== '' ? token : null;
+  }
+
+  function setSessionCookie(res, token, expiresAt) {
+    const expMs = expiresAt instanceof Date ? expiresAt.getTime() : Number(expiresAt);
+    const maxAge = Number.isFinite(expMs) ? Math.max(0, Math.floor((expMs - Date.now()) / 1000)) : 0;
+    res.setHeader(
+      'Set-Cookie',
+      `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secureCookie}`,
+    );
+  }
+
+  function clearSessionCookie(res) {
+    res.setHeader(
+      'Set-Cookie',
+      `${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureCookie}`,
+    );
+  }
+
+  async function currentUser(req) {
+    const token = sessionTokenFromRequest(req);
+    if (!token) return { user: null, token: null };
+    const user = await authService.authenticateSession(token);
+    if (!user) return { user: null, token };
+    return { user, token };
+  }
+
+  /* ---------------- auth endpoints ---------------- */
+
+  async function handleAuth(req, res, method, pathname) {
+    if (pathname === '/auth/login') {
+      if (method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+      if (!isSameOrigin(req, config)) return sendJson(res, 403, { error: 'cross_origin_request' });
+      const text = await readBody(req, LIMIT_AUTH);
+      let body;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return sendJson(res, 400, { error: 'invalid_json' });
+      }
+      if (!isPlainObject(body)) return sendJson(res, 400, { error: 'invalid_json' });
+      const email = typeof body.email === 'string' ? body.email : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      try {
+        const result = await authService.login(email, password, { ip: clientIp(req) });
+        setSessionCookie(res, result.token, result.expiresAt);
+        return sendJson(res, 200, {
+          ok: true,
+          user: { id: result.user.id, email: result.user.email },
+        });
+      } catch (err) {
+        if (err instanceof AppError && err.statusCode === 401) {
+          return sendJson(res, 401, { error: 'invalid_credentials' });
+        }
+        if (err instanceof AppError && err.statusCode === 429) {
+          return sendJson(res, 429, {
+            error: 'too_many_attempts',
+            error_description: err.message,
+          }, { headers: { 'Retry-After': '300' } });
+        }
+        throw err;
+      }
+    }
+
+    if (pathname === '/auth/logout') {
+      if (method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+      if (!isSameOrigin(req, config)) return sendJson(res, 403, { error: 'cross_origin_request' });
+      const token = sessionTokenFromRequest(req);
+      await authService.logout(token);
+      clearSessionCookie(res);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname === '/auth/me') {
+      if (method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+      const { user } = await currentUser(req);
+      if (!user) return sendJson(res, 401, { error: 'unauthorized' });
+      return sendJson(res, 200, { user: { id: user.id, email: user.email } });
+    }
+
+    return sendJson(res, 404, { error: 'not_found' });
+  }
+
   /* ---------------- admin API ---------------- */
 
   async function handleAdmin(req, res, method, pathname) {
-    const authHeader = req.headers.authorization;
-    const expected = `Bearer ${config.adminSecret}`;
-    if (typeof authHeader !== 'string' || !safeEqualStrings(authHeader, expected)) {
-      return sendJson(res, 401, { error: 'unauthorized' }, { headers: { 'WWW-Authenticate': 'Bearer' } });
+    const { user } = await currentUser(req);
+    if (!user) {
+      return sendJson(res, 401, { error: 'unauthorized' });
+    }
+    if (method !== 'GET' && method !== 'HEAD' && !isSameOrigin(req, config)) {
+      return sendJson(res, 403, { error: 'cross_origin_request' });
     }
 
     if (pathname === '/_admin/health') {
@@ -298,12 +449,8 @@ export function createControlServer({ config, manager, oauth, mcp, logger = cons
           error_description: 'Request body must be valid JSON',
         });
       }
-      const xff = req.headers['x-forwarded-for'];
-      let ip;
-      if (typeof xff === 'string' && xff.trim() !== '') ip = xff.split(',')[0].trim();
-      else ip = req.socket?.remoteAddress || 'unknown';
       try {
-        const result = oauthService.registerClient(body, { ip });
+        const result = oauthService.registerClient(body, { ip: clientIp(req) });
         return sendJson(res, result.status || 201, result.body);
       } catch (err) {
         if (err instanceof OAuthError) return sendOAuthError(res, err);
@@ -313,23 +460,71 @@ export function createControlServer({ config, manager, oauth, mcp, logger = cons
 
     if (pathname === '/oauth/authorize') {
       if (method === 'GET') {
+        const { user } = await currentUser(req);
         const params = {};
         for (const [key, value] of url.searchParams) {
           Object.defineProperty(params, key, { value, enumerable: true, writable: true, configurable: true });
         }
         const result = oauthService.validateAuthorizationRequest(params);
-        if (result.kind === 'consent') return sendHtml(res, 200, oauthService.renderConsentPage(result));
+        if (result.kind === 'consent') {
+          return sendHtml(res, 200, oauthService.renderConsentPage(result, { user }));
+        }
         if (result.kind === 'redirect') return sendRedirect(res, result.location, 302);
         return sendHtml(res, result.status || 400, oauthService.renderErrorPage(result.message || 'Invalid request'));
       }
       if (method === 'POST') {
+        if (!isSameOrigin(req, config)) return sendJson(res, 403, { error: 'cross_origin_request' });
         const text = await readBody(req, LIMIT_AUTHORIZE);
         const params = parseForm(text);
-        const result = oauthService.decideAuthorization(params);
-        if (result.kind === 'consent') {
-          return sendHtml(res, result.status || 200, result.html || oauthService.renderConsentPage(result));
+        const preValidation = oauthService.validateAuthorizationRequest(params);
+        if (preValidation.kind === 'redirect') return sendRedirect(res, preValidation.location, 302);
+        if (preValidation.kind !== 'consent') {
+          return sendHtml(res, preValidation.status || 400, oauthService.renderErrorPage(preValidation.message || 'Invalid request'));
         }
-        if (result.kind === 'redirect') return sendRedirect(res, result.location, result.status || 302);
+        let { user } = await currentUser(req);
+        let newSession = null;
+        let loginError = null;
+        if (!user && params.decision === 'approve'
+          && (typeof params.email === 'string' || typeof params.password === 'string')) {
+          try {
+            const session = await authService.login(params.email || '', params.password || '', {
+              ip: clientIp(req),
+            });
+            user = session.user;
+            newSession = session;
+          } catch (err) {
+            if (err instanceof AppError && err.statusCode === 401) {
+              loginError = 'ACCESS DENIED — INVALID EMAIL OR PASSWORD';
+            } else if (err instanceof AppError && err.statusCode === 429) {
+              loginError = 'TOO MANY LOGIN ATTEMPTS — TRY AGAIN LATER';
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        if (loginError) {
+          return sendHtml(res, 401, oauthService.renderConsentPage(preValidation, { user: null, error: loginError }));
+        }
+
+        const result = oauthService.decideAuthorization(params, { user });
+        if (result.kind === 'redirect') {
+          if (newSession) setSessionCookie(res, newSession.token, newSession.expiresAt);
+          return sendRedirect(res, result.location, result.status || 302);
+        }
+        if (result.kind === 'consent') {
+          return sendHtml(
+            res,
+            result.status || 200,
+            result.html || oauthService.renderConsentPage(preValidation, { user }),
+          );
+        }
+        if (result.kind === 'login_required') {
+          return sendHtml(res, 401, oauthService.renderConsentPage(preValidation, {
+            user: null,
+            error: 'SIGN IN TO AUTHORIZE',
+          }));
+        }
         return sendHtml(res, result.status || 400, oauthService.renderErrorPage(result.message || 'Invalid request'));
       }
       return sendMethodNotAllowed(res, 'GET, POST');
@@ -351,24 +546,24 @@ export function createControlServer({ config, manager, oauth, mcp, logger = cons
 
     if (pathname === '/mcp') {
       if (method !== 'POST') return sendMethodNotAllowed(res, 'POST, OPTIONS');
-      const auth = oauthService.authenticate(req.headers.authorization);
-      if (!auth.ok) {
-        if (auth.reason === 'missing') {
+      const tokenAuth = oauthService.authenticate(req.headers.authorization);
+      if (!tokenAuth.ok) {
+        if (tokenAuth.reason === 'missing') {
           return sendJson(res, 401, { error: 'invalid_token' }, {
             headers: { 'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl}"` },
           });
         }
-        if (auth.reason === 'insufficient_scope') {
+        if (tokenAuth.reason === 'insufficient_scope') {
           return sendJson(res, 403, {
             error: 'insufficient_scope',
-            error_description: auth.description,
+            error_description: tokenAuth.description,
           }, {
             headers: {
               'WWW-Authenticate': `Bearer error="insufficient_scope", scope="mcp:deploy", resource_metadata="${resourceMetadataUrl}"`,
             },
           });
         }
-        const description = sanitizeHeaderValue(auth.description || 'Invalid or expired access token');
+        const description = sanitizeHeaderValue(tokenAuth.description || 'Invalid or expired access token');
         return sendJson(res, 401, {
           error: 'invalid_token',
           error_description: description,
@@ -499,6 +694,9 @@ export function createControlServer({ config, manager, oauth, mcp, logger = cons
       res.setHeader('Access-Control-Expose-Headers', 'WWW-Authenticate, MCP-Protocol-Version');
       return handlePublic(req, res, url, method, pathname);
     }
+    if (pathname === '/auth' || pathname.startsWith('/auth/')) {
+      return handleAuth(req, res, method, pathname);
+    }
     if (pathname === '/_admin' || pathname.startsWith('/_admin/')) {
       return handleAdmin(req, res, method, pathname);
     }
@@ -568,64 +766,105 @@ export function createControlServer({ config, manager, oauth, mcp, logger = cons
     });
   });
 
+  server.auth = authService;
   server.oauth = oauthService;
   server.mcp = mcpHandler;
   return server;
 }
 
-export async function startControlServer({ config, manager, oauth, mcp, logger = console } = {}) {
+export async function startControlServer({ config, manager, auth, oauth, mcp, logger = console } = {}) {
+  let authService = auth;
+  let ownsAuth = false;
+  if (!authService) {
+    authService = new AuthService({
+      store: new PostgresUserStore({ connectionString: config.databaseUrl, logger }),
+      logger,
+    });
+    await authService.init();
+    ownsAuth = true;
+  }
   const oauthService = oauth || new OAuthService({ config, logger });
   const mcpHandler = mcp || new McpHandler({ manager, logger });
-  const server = createControlServer({ config, manager, oauth: oauthService, mcp: mcpHandler, logger });
-
-  await new Promise((resolve, reject) => {
-    const onError = (err) => {
-      server.off('listening', onListening);
-      reject(err);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(config.controlPort, config.controlHost);
+  const server = createControlServer({
+    config,
+    manager,
+    auth: authService,
+    oauth: oauthService,
+    mcp: mcpHandler,
+    logger,
   });
+
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(config.controlPort, config.controlHost);
+    });
+  } catch (err) {
+    if (ownsAuth) {
+      try {
+        await authService.close();
+      } catch {
+        // ignore
+      }
+    }
+    throw err;
+  }
 
   let closePromise = null;
   const close = () => {
     if (closePromise) return closePromise;
-    closePromise = new Promise((resolve) => {
-      let finished = false;
-      const finish = () => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(fallback);
-        resolve();
-      };
-      const fallback = setTimeout(() => {
+    closePromise = (async () => {
+      await new Promise((resolve) => {
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(fallback);
+          resolve();
+        };
+        const fallback = setTimeout(() => {
+          try {
+            server.closeAllConnections?.();
+          } catch {
+            // ignore
+          }
+          finish();
+        }, 3000);
+        fallback.unref?.();
         try {
-          server.closeAllConnections?.();
+          server.close(() => finish());
+        } catch {
+          finish();
+          return;
+        }
+        try {
+          server.closeIdleConnections?.();
         } catch {
           // ignore
         }
-        finish();
-      }, 3000);
-      fallback.unref?.();
-      try {
-        server.close(() => finish());
-      } catch {
-        finish();
-        return;
+      });
+      if (ownsAuth) {
+        try {
+          await authService.close();
+        } catch (err) {
+          (logger.warn || logger.error || logger.log)?.call(
+            logger,
+            `[control] auth close error: ${err?.message || err}`,
+          );
+        }
       }
-      try {
-        server.closeIdleConnections?.();
-      } catch {
-        // ignore
-      }
-    });
+    })();
     return closePromise;
   };
 
-  return { server, oauth: oauthService, mcp: mcpHandler, close };
+  return { server, auth: authService, oauth: oauthService, mcp: mcpHandler, close };
 }

@@ -65,7 +65,8 @@ test('buildServiceEnv keeps only allowlisted host vars and hides secrets', () =>
     TMPDIR: '/tmp/x',
     SSL_CERT_FILE: '/etc/ssl/cert.pem',
     LD_LIBRARY_PATH: '/opt/lib',
-    ADMIN_SECRET: 'super-secret-admin',
+    DATABASE_URL: 'postgres://user:pass@localhost:5432/test',
+    BOOTSTRAP_PASSWORD: 'super-secret-bootstrap',
     OAUTH_SECRET: 'super-secret-oauth',
     GITHUB_TOKEN: 'ghp_secret',
     RANDOM_PARENT_VAR: 'should-not-leak',
@@ -88,7 +89,8 @@ test('buildServiceEnv keeps only allowlisted host vars and hides secrets', () =>
     HOSTNAME: '127.0.0.1',
     BIND_HOST: '127.0.0.1',
   });
-  assert.equal('ADMIN_SECRET' in env, false);
+  assert.equal('DATABASE_URL' in env, false);
+  assert.equal('BOOTSTRAP_PASSWORD' in env, false);
   assert.equal('OAUTH_SECRET' in env, false);
   assert.equal('GITHUB_TOKEN' in env, false);
   assert.equal('RANDOM_PARENT_VAR' in env, false);
@@ -210,8 +212,9 @@ test('CaddyClient.ensureControlRoutes installs control routes with one atomic PA
   const staleControl = { '@id': 'zlambda-admin-auth', handle: [{ handler: 'static_response', status_code: 500 }] };
   const existingService = buildServiceRoute('/app1', 3001);
   const admin = await startFakeCaddyAdmin([staleControl, existingService, { '@id': 'zlambda-public' }]);
+
   try {
-    const client = new CaddyClient({ baseUrl: admin.baseUrl, adminSecret: 'secret123', controlPort: 9000 });
+    const client = new CaddyClient({ baseUrl: admin.baseUrl, controlPort: 9000 });
     await client.waitReady(2000, 20);
     await client.ensureControlRoutes();
 
@@ -221,19 +224,17 @@ test('CaddyClient.ensureControlRoutes installs control routes with one atomic PA
     const installed = patches[0].body;
     assert.ok(Array.isArray(installed));
     assert.deepEqual(installed.map((r) => r['@id']), [
-      'zlambda-admin-auth',
       'zlambda-admin',
       'zlambda-public',
       'zlambda-svc-app1',
     ]);
-    const [auth, adminProxy, pub, service] = installed;
-    assert.deepEqual(auth.match[0].path, ['/_admin', '/_admin/*']);
-    assert.deepEqual(auth.match[0].not, [{ header: { Authorization: ['Bearer secret123'] } }]);
-    assert.equal(auth.handle[0].status_code, 401);
-    assert.equal(auth.terminal, true);
+    const [adminProxy, pub, service] = installed;
+    assert.equal(installed.some((r) => r['@id'] === 'zlambda-admin-auth'), false);
+    assert.equal(JSON.stringify(installed).includes('Bearer'), false);
     assert.deepEqual(adminProxy.match, [{ path: ['/_admin', '/_admin/*'] }]);
     assert.equal(adminProxy.handle[0].upstreams[0].dial, '127.0.0.1:9000');
-    assert.deepEqual(pub.match, [{ path: ['/', '/ui', '/ui/*', '/mcp', '/oauth/*', '/.well-known/*'] }]);
+    assert.deepEqual(pub.match, [{ path: ['/', '/ui', '/ui/*', '/auth/*', '/mcp', '/oauth/*', '/.well-known/*'] }]);
+    assert.equal(pub.handle[0].upstreams[0].dial, '127.0.0.1:9000');
     assert.deepEqual(service, existingService);
     assert.deepEqual(admin.stored, installed);
 
@@ -241,7 +242,6 @@ test('CaddyClient.ensureControlRoutes installs control routes with one atomic PA
     await client.ensureControlRoutes();
     assert.equal(admin.calls.filter((c) => c.method === 'PATCH').length, 2);
     assert.deepEqual(admin.stored.map((r) => r['@id']), [
-      'zlambda-admin-auth',
       'zlambda-admin',
       'zlambda-public',
       'zlambda-svc-app1',
@@ -254,7 +254,6 @@ test('CaddyClient.ensureControlRoutes installs control routes with one atomic PA
 
 test('CaddyClient.upsertServiceRoute replaces or appends a route atomically via PATCH', async () => {
   const initial = [
-    { '@id': 'zlambda-admin-auth' },
     { '@id': 'zlambda-admin' },
     { '@id': 'zlambda-public' },
     buildServiceRoute('/app1', 3001),
@@ -262,13 +261,12 @@ test('CaddyClient.upsertServiceRoute replaces or appends a route atomically via 
   ];
   const admin = await startFakeCaddyAdmin(initial);
   try {
-    const client = new CaddyClient({ baseUrl: admin.baseUrl, adminSecret: 'secret123', controlPort: 9000 });
+    const client = new CaddyClient({ baseUrl: admin.baseUrl, controlPort: 9000 });
 
     await client.upsertServiceRoute(buildServiceRoute('/app1', 3999));
     let patches = admin.calls.filter((c) => c.method === 'PATCH');
     assert.equal(patches.length, 1);
     assert.deepEqual(admin.stored.map((r) => r['@id']), [
-      'zlambda-admin-auth',
       'zlambda-admin',
       'zlambda-public',
       'zlambda-svc-app2',
@@ -282,7 +280,6 @@ test('CaddyClient.upsertServiceRoute replaces or appends a route atomically via 
     patches = admin.calls.filter((c) => c.method === 'PATCH');
     assert.equal(patches.length, 2);
     assert.deepEqual(admin.stored.map((r) => r['@id']), [
-      'zlambda-admin-auth',
       'zlambda-admin',
       'zlambda-public',
       'zlambda-svc-app2',
@@ -474,8 +471,12 @@ function makeConfig(dir, overrides = {}) {
     restartMaxDelayMs: 200,
     downloadTimeoutMs: 5000,
     caddyReadyTimeoutMs: 5000,
-    adminSecret: 'x'.repeat(20),
+    databaseUrl: 'postgres://user:pass@localhost:5432/test',
     oauthSecret: 'y'.repeat(20),
+    bootstrapEmail: '',
+    bootstrapPassword: '',
+    sessionCookieName: 'zsession',
+    sessionTtlMs: 604800000,
     githubToken: '',
     gistId: '',
     gistFilename: 'zlambda-state.json',

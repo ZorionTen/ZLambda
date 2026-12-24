@@ -5,9 +5,10 @@ import { OAuthService, OAuthError } from '../src/oauth.js';
 
 const CONFIG = {
   publicUrl: 'https://z.test',
-  adminSecret: 'test-admin-secret-0123456789',
   oauthSecret: 'test-oauth-secret-0123456789',
 };
+
+const TEST_USER = { id: '42', email: 'admin@example.com' };
 
 const quietLogger = { log() {}, error() {}, warn() {} };
 
@@ -75,7 +76,7 @@ function validAuthorizeParams(client, redirectUri, extra = {}) {
   };
 }
 
-function approveAndGetCode(service, client, redirectUri, extra = {}) {
+function approveAndGetCode(service, client, redirectUri, extra = {}, user = TEST_USER) {
   const verifier = extra.verifier || crypto.randomBytes(32).toString('base64url');
   const params = {
     response_type: 'code',
@@ -93,8 +94,7 @@ function approveAndGetCode(service, client, redirectUri, extra = {}) {
   const decision = service.decideAuthorization({
     ...params,
     decision: 'approve',
-    admin_secret: CONFIG.adminSecret,
-  });
+  }, { user });
   assert.equal(decision.kind, 'redirect');
   const location = new URL(decision.location);
   return {
@@ -365,6 +365,8 @@ test('consent page shows client details, escapes HTML, and handles decisions', (
   };
   const validation = service.validateAuthorizationRequest(params);
   assert.equal(validation.kind, 'consent');
+
+  // Signed-out consent page: login fields, no admin secret field.
   const html = service.renderConsentPage(validation);
   assert.ok(html.includes('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; Co'));
   assert.equal(html.includes('<script>'), false);
@@ -372,10 +374,18 @@ test('consent page shows client details, escapes HTML, and handles decisions', (
   assert.ok(html.includes('mcp:deploy'));
   assert.ok(html.includes('https://z.test/mcp'));
   assert.ok(html.includes('method="post" action="/oauth/authorize"'));
-  assert.ok(html.includes('name="admin_secret"'));
+  assert.ok(html.includes('name="email"'));
+  assert.ok(html.includes('type="email"'));
+  assert.ok(html.includes('autocomplete="username"'));
+  assert.ok(html.includes('name="password"'));
+  assert.ok(html.includes('type="password"'));
+  assert.ok(html.includes('autocomplete="current-password"'));
+  assert.equal(html.includes('admin_secret'), false);
+  assert.equal(/admin[_ ]?secret/i.test(html), false);
   assert.ok(html.includes('name="decision" value="approve"'));
   assert.ok(html.includes('AUTHORIZE'));
   assert.ok(html.includes('name="decision" value="deny"'));
+  assert.match(html, /name="decision" value="deny"[^>]*formnovalidate/);
   assert.ok(html.includes('DENY'));
   assert.ok(html.includes('/ui/styles.css'));
   assert.ok(html.includes(`name="code_challenge" value="${challenge}"`));
@@ -385,6 +395,22 @@ test('consent page shows client details, escapes HTML, and handles decisions', (
   assert.equal(/<style/i.test(html), false);
   assert.ok(/deploy/i.test(html) && /delete/i.test(html) && /MCP/.test(html));
 
+  // Signed-in consent page: shows email, no credential fields.
+  const signedInHtml = service.renderConsentPage(validation, { user: TEST_USER });
+  assert.ok(signedInHtml.includes('SIGNED IN AS'));
+  assert.ok(signedInHtml.includes('admin@example.com'));
+  assert.equal(signedInHtml.includes('name="email"'), false);
+  assert.equal(signedInHtml.includes('name="password"'), false);
+  assert.equal(signedInHtml.includes('name="admin_secret"'), false);
+  assert.ok(signedInHtml.includes('name="decision" value="approve"'));
+  assert.ok(signedInHtml.includes('name="decision" value="deny"'));
+
+  // Signed-in email is HTML-escaped.
+  const escapedUserHtml = service.renderConsentPage(validation, { user: { id: 'x', email: '<b>u</b>@example.com' } });
+  assert.ok(escapedUserHtml.includes('&lt;b&gt;u&lt;/b&gt;@example.com'));
+  assert.equal(escapedUserHtml.includes('<b>u</b>'), false);
+
+  // Deny works without a signed-in user.
   const denied = service.decideAuthorization({ ...params, decision: 'deny' });
   assert.equal(denied.kind, 'redirect');
   const deniedLoc = new URL(denied.location);
@@ -392,26 +418,27 @@ test('consent page shows client details, escapes HTML, and handles decisions', (
   assert.equal(deniedLoc.searchParams.get('state'), 'st-1');
   assert.equal(deniedLoc.searchParams.get('iss'), 'https://z.test');
 
-  const wrong = service.decideAuthorization({ ...params, decision: 'approve', admin_secret: 'wrong' });
-  assert.equal(wrong.kind, 'consent');
-  assert.equal(wrong.status, 401);
-  assert.ok(wrong.html.includes('ACCESS DENIED — INVALID ADMIN SECRET'));
-  assert.ok(wrong.html.includes('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; Co'));
-  assert.ok(wrong.html.includes('https://client.test/callback?a=1&amp;b=2'));
+  // Approve without a signed-in user requires login.
+  const loginRequired = service.decideAuthorization({ ...params, decision: 'approve' });
+  assert.equal(loginRequired.kind, 'login_required');
+  const loginRequiredWithEmpty = service.decideAuthorization({ ...params, decision: 'approve' }, { user: { id: '1', email: '' } });
+  assert.equal(loginRequiredWithEmpty.kind, 'login_required');
 
-  const missing = service.decideAuthorization({ ...params, decision: 'approve' });
-  assert.equal(missing.kind, 'consent');
-  assert.equal(missing.status, 401);
-
-  const badDecision = service.decideAuthorization({ ...params, decision: 'maybe', admin_secret: CONFIG.adminSecret });
+  const badDecision = service.decideAuthorization({ ...params, decision: 'maybe' }, { user: TEST_USER });
   assert.equal(badDecision.kind, 'consent');
   assert.equal(badDecision.status, 400);
+  assert.ok(badDecision.html.includes('admin@example.com'));
 
-  const badClient = service.decideAuthorization({ ...params, client_id: 'bogus', decision: 'approve' });
+  const badDecisionAnon = service.decideAuthorization({ ...params, decision: 'maybe' });
+  assert.equal(badDecisionAnon.kind, 'consent');
+  assert.equal(badDecisionAnon.status, 400);
+  assert.ok(badDecisionAnon.html.includes('name="email"'));
+
+  const badClient = service.decideAuthorization({ ...params, client_id: 'bogus', decision: 'approve' }, { user: TEST_USER });
   assert.equal(badClient.kind, 'html_error');
   assert.equal(badClient.status, 400);
 
-  const approved = service.decideAuthorization({ ...params, decision: 'approve', admin_secret: CONFIG.adminSecret });
+  const approved = service.decideAuthorization({ ...params, decision: 'approve' }, { user: TEST_USER });
   assert.equal(approved.kind, 'redirect');
   const loc = new URL(approved.location);
   assert.equal(`${loc.origin}${loc.pathname}`, 'https://client.test/callback');
@@ -423,7 +450,7 @@ test('consent page shows client details, escapes HTML, and handles decisions', (
   assert.equal(typeof code, 'string');
   const payload = decodePayload(code);
   assert.equal(payload.typ, 'code');
-  assert.equal(payload.sub, 'admin');
+  assert.equal(payload.sub, 'admin@example.com');
   assert.equal(payload.aud, 'https://z.test/mcp');
   assert.equal(payload.scope, 'mcp:deploy');
   assert.equal(payload.exp - payload.iat, 300);
@@ -484,11 +511,12 @@ test('authorization code exchange enforces PKCE, client, redirect, resource and 
   assert.equal(at.typ, 'at');
   assert.equal(at.aud, 'https://z.test/mcp');
   assert.equal(at.scope, 'mcp:deploy');
-  assert.equal(at.sub, 'admin');
+  assert.equal(at.sub, 'admin@example.com');
   assert.equal(at.exp - at.iat, 3600);
   const rt = decodePayload(tokens.refresh_token);
   assert.equal(rt.typ, 'rt');
   assert.equal(rt.aud, 'https://z.test/mcp');
+  assert.equal(rt.sub, 'admin@example.com');
   assert.equal(rt.exp - rt.iat, 30 * 24 * 60 * 60);
   assert.notEqual(rt.jti, at.jti);
 
@@ -563,7 +591,7 @@ test('confidential clients must present client_secret at token endpoint', () => 
     },
     { ip: '203.0.113.9' },
   ).body;
-  const { verifier, code, params } = approveAndGetCode(service, conf, redirectUri);
+  const { verifier, code } = approveAndGetCode(service, conf, redirectUri);
   const base = {
     grant_type: 'authorization_code',
     code,
@@ -579,10 +607,7 @@ test('confidential clients must present client_secret at token endpoint', () => 
   // Wrong secret does not consume the code.
   const tokens = service.exchangeToken({ ...base, client_secret: conf.client_secret });
   assert.equal(tokens.token_type, 'Bearer');
-
-  // Missing admin secret is not accepted for consent.
-  const wrong = service.decideAuthorization({ ...params, decision: 'approve', admin_secret: 'nope' });
-  assert.equal(wrong.status, 401);
+  assert.equal(decodePayload(tokens.access_token).sub, 'admin@example.com');
 });
 
 test('refresh tokens rotate, reject replay, expiry and scope broadening', () => {
@@ -640,6 +665,8 @@ test('refresh tokens rotate, reject replay, expiry and scope broadening', () => 
   assert.equal(second.scope, 'mcp:deploy');
   assert.notEqual(second.access_token, first.access_token);
   assert.notEqual(second.refresh_token, first.refresh_token);
+  assert.equal(decodePayload(second.access_token).sub, 'admin@example.com');
+  assert.equal(decodePayload(second.refresh_token).sub, 'admin@example.com');
   assert.equal(service.authenticate(`Bearer ${second.access_token}`).ok, true);
   assert.equal(service.authenticate(`Bearer ${first.access_token}`).ok, true);
 
@@ -693,7 +720,7 @@ test('access token authentication distinguishes missing, invalid and insufficien
   assert.equal(ok.ok, true);
   assert.equal(ok.claims.aud, 'https://z.test/mcp');
   assert.equal(ok.claims.scope, 'mcp:deploy');
-  assert.equal(ok.claims.sub, 'admin');
+  assert.equal(ok.claims.sub, 'admin@example.com');
   assert.equal(service.authenticate(`bearer ${tokens.access_token}`).ok, true);
 
   assert.deepEqual(
@@ -712,7 +739,7 @@ test('access token authentication distinguishes missing, invalid and insufficien
     cid: decodePayload(client.client_id).cid,
     scope: 'other',
     aud: service.resource,
-    sub: 'admin',
+    sub: 'someone@example.com',
     iat: nowSec,
     exp: nowSec + 3600,
   });
@@ -726,11 +753,37 @@ test('access token authentication distinguishes missing, invalid and insufficien
     cid: decodePayload(client.client_id).cid,
     scope: 'mcp:deploy',
     aud: 'https://other.test/mcp',
-    sub: 'admin',
+    sub: 'someone@example.com',
     iat: nowSec,
     exp: nowSec + 3600,
   });
   assert.equal(service.authenticate(`Bearer ${wrongAud}`).reason, 'invalid');
+
+  const emptySub = service._sign({
+    typ: 'at',
+    jti: crypto.randomUUID(),
+    cid: decodePayload(client.client_id).cid,
+    scope: 'mcp:deploy',
+    aud: service.resource,
+    sub: '',
+    iat: nowSec,
+    exp: nowSec + 3600,
+  });
+  assert.equal(service.authenticate(`Bearer ${emptySub}`).reason, 'invalid');
+
+  const otherUser = service._sign({
+    typ: 'at',
+    jti: crypto.randomUUID(),
+    cid: decodePayload(client.client_id).cid,
+    scope: 'mcp:deploy',
+    aud: service.resource,
+    sub: 'second.user@example.com',
+    iat: nowSec,
+    exp: nowSec + 3600,
+  });
+  const otherAuth = service.authenticate(`Bearer ${otherUser}`);
+  assert.equal(otherAuth.ok, true);
+  assert.equal(otherAuth.claims.sub, 'second.user@example.com');
 
   advanceMs(3601 * 1000);
   assert.equal(service.authenticate(`Bearer ${tokens.access_token}`).reason, 'invalid');

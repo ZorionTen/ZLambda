@@ -109,9 +109,6 @@ export class OAuthService {
     if (typeof config.publicUrl !== 'string' || config.publicUrl === '') {
       throw new Error('OAuthService requires config.publicUrl');
     }
-    if (typeof config.adminSecret !== 'string' || config.adminSecret === '') {
-      throw new Error('OAuthService requires config.adminSecret');
-    }
     if (typeof config.oauthSecret !== 'string' || config.oauthSecret === '') {
       throw new Error('OAuthService requires config.oauthSecret');
     }
@@ -530,9 +527,10 @@ export class OAuthService {
     return { kind: 'consent', client, params: normalized };
   }
 
-  renderConsentPage(validation, { error } = {}) {
+  renderConsentPage(validation, { error, user = null } = {}) {
     const clientName = validation?.client?.name ?? 'Unknown client';
     const p = validation?.params || {};
+    const signedInUser = user && typeof user.email === 'string' && user.email !== '' ? user : null;
     const hidden = [
       ['client_id', p.client_id],
       ['redirect_uri', p.redirect_uri],
@@ -550,6 +548,23 @@ export class OAuthService {
     const errorBlock = error
       ? `\n      <div class="alert alert-error" role="alert">${escapeHtml(error)}</div>`
       : '';
+
+    const signedInBlock = signedInUser
+      ? `\n      <p class="oauth-signed-in">SIGNED IN AS <strong>${escapeHtml(signedInUser.email)}</strong></p>`
+      : '';
+
+    const credentialsBlock = signedInUser
+      ? ''
+      : `
+        <div class="field">
+          <label for="oauth-email">EMAIL</label>
+          <input id="oauth-email" class="input" type="email" name="email" autocomplete="username" autocapitalize="off" spellcheck="false" required>
+        </div>
+        <div class="field">
+          <label for="oauth-password">PASSWORD</label>
+          <input id="oauth-password" class="input" type="password" name="password" autocomplete="current-password" required>
+          <p class="help">SIGN IN WITH YOUR ZLAMBDA ACCOUNT TO AUTHORIZE THIS CLIENT.</p>
+        </div>`;
 
     return `<!doctype html>
 <html lang="en">
@@ -569,7 +584,7 @@ export class OAuthService {
     </div>
     <section class="panel login-panel" aria-labelledby="oauth-title">
       <h1 id="oauth-title">AUTHORIZE MCP ACCESS</h1>
-      <p class="oauth-warning" role="note">WARNING: APPROVING ALLOWS THIS CLIENT TO DEPLOY, DELETE, AND MANAGE SERVICES VIA MCP WITH FULL ADMIN ACCESS.</p>
+      <p class="oauth-warning" role="note">WARNING: APPROVING ALLOWS THIS CLIENT TO DEPLOY, DELETE, AND MANAGE SERVICES VIA MCP WITH FULL ACCOUNT ACCESS.</p>
       <dl class="oauth-meta">
         <dt>CLIENT</dt>
         <dd>${escapeHtml(clientName)}</dd>
@@ -579,17 +594,12 @@ export class OAuthService {
         <dd>${escapeHtml(p.scope ?? '')}</dd>
         <dt>RESOURCE</dt>
         <dd>${escapeHtml(p.resource ?? '')}</dd>
-      </dl>${errorBlock}
-      <form class="login-form" method="post" action="/oauth/authorize" autocomplete="off">
-        ${hidden}
-        <div class="field">
-          <label for="oauth-admin-secret">ADMIN SECRET</label>
-          <input id="oauth-admin-secret" class="input" type="password" name="admin_secret" autocomplete="off" autocapitalize="off" spellcheck="false" required>
-          <p class="help">REQUIRED TO CONFIRM THIS ADMIN-LEVEL AUTHORIZATION.</p>
-        </div>
+      </dl>${signedInBlock}${errorBlock}
+      <form class="login-form" method="post" action="/oauth/authorize">
+        ${hidden}${credentialsBlock}
         <div class="oauth-actions">
           <button type="submit" name="decision" value="approve" class="btn btn-primary">AUTHORIZE</button>
-          <button type="submit" name="decision" value="deny" class="btn btn-secondary">DENY</button>
+          <button type="submit" name="decision" value="deny" class="btn btn-secondary" formnovalidate>DENY</button>
         </div>
       </form>
     </section>
@@ -605,7 +615,7 @@ export class OAuthService {
     return errorPageHtml(message);
   }
 
-  decideAuthorization(rawParams) {
+  decideAuthorization(rawParams, { user = null } = {}) {
     const params = isPlainObject(rawParams) ? rawParams : {};
     const validation = this.validateAuthorizationRequest(params);
     if (validation.kind !== 'consent') return validation;
@@ -627,17 +637,15 @@ export class OAuthService {
       return {
         kind: 'consent',
         status: 400,
-        html: this.renderConsentPage(validation, { error: 'INVALID DECISION — CHOOSE AUTHORIZE OR DENY' }),
+        html: this.renderConsentPage(validation, {
+          user,
+          error: 'INVALID DECISION — CHOOSE AUTHORIZE OR DENY',
+        }),
       };
     }
 
-    const provided = typeof params.admin_secret === 'string' ? params.admin_secret : '';
-    if (provided === '' || !safeEqualStrings(provided, this.config.adminSecret)) {
-      return {
-        kind: 'consent',
-        status: 401,
-        html: this.renderConsentPage(validation, { error: 'ACCESS DENIED — INVALID ADMIN SECRET' }),
-      };
+    if (!user || typeof user.email !== 'string' || user.email === '') {
+      return { kind: 'login_required' };
     }
 
     const client = validation.client;
@@ -652,7 +660,7 @@ export class OAuthService {
       code_challenge: p.code_challenge,
       scope: p.scope,
       aud: p.resource,
-      sub: 'admin',
+      sub: user.email,
       iat,
       exp,
     });
@@ -670,7 +678,7 @@ export class OAuthService {
 
   /* ---------------- token endpoint ---------------- */
 
-  _issueTokens({ cid, scope, aud }) {
+  _issueTokens({ cid, scope, aud, sub }) {
     const iat = this._nowSec();
     const accessExp = iat + this.accessTtlSec;
     const refreshExp = iat + this.refreshTtlSec;
@@ -680,7 +688,7 @@ export class OAuthService {
       cid,
       scope,
       aud,
-      sub: 'admin',
+      sub,
       iat,
       exp: accessExp,
     });
@@ -690,7 +698,7 @@ export class OAuthService {
       cid,
       scope,
       aud,
-      sub: 'admin',
+      sub,
       iat,
       exp: refreshExp,
     });
@@ -731,7 +739,8 @@ export class OAuthService {
 
       const code = this._verify(codeRaw, 'code');
       if (!code || typeof code.jti !== 'string' || typeof code.cid !== 'string' || typeof code.redirect_uri !== 'string'
-        || typeof code.code_challenge !== 'string' || typeof code.scope !== 'string' || typeof code.aud !== 'string') {
+        || typeof code.code_challenge !== 'string' || typeof code.scope !== 'string' || typeof code.aud !== 'string'
+        || typeof code.sub !== 'string' || code.sub === '') {
         throw new OAuthError(400, 'invalid_grant', 'Authorization code is invalid or expired');
       }
       if (code.cid !== client.cid || code.redirect_uri !== redirectUri) {
@@ -754,7 +763,7 @@ export class OAuthService {
       if (!this._consume(code.jti, code.exp * 1000)) {
         throw new OAuthError(400, 'invalid_grant', 'Authorization code has already been used');
       }
-      return this._issueTokens({ cid: client.cid, scope: code.scope, aud: code.aud });
+      return this._issueTokens({ cid: client.cid, scope: code.scope, aud: code.aud, sub: code.sub });
     }
 
     // refresh_token
@@ -762,7 +771,7 @@ export class OAuthService {
     if (!refreshRaw) throw new OAuthError(400, 'invalid_request', 'refresh_token is required');
     const rt = this._verify(refreshRaw, 'rt');
     if (!rt || typeof rt.jti !== 'string' || typeof rt.cid !== 'string' || typeof rt.scope !== 'string'
-      || typeof rt.aud !== 'string') {
+      || typeof rt.aud !== 'string' || typeof rt.sub !== 'string' || rt.sub === '') {
       throw new OAuthError(400, 'invalid_grant', 'Refresh token is invalid or expired');
     }
     if (rt.cid !== client.cid) {
@@ -795,7 +804,7 @@ export class OAuthService {
     if (!this._consume(rt.jti, rt.exp * 1000)) {
       throw new OAuthError(400, 'invalid_grant', 'Refresh token has already been used');
     }
-    return this._issueTokens({ cid: client.cid, scope, aud: rt.aud });
+    return this._issueTokens({ cid: client.cid, scope, aud: rt.aud, sub: rt.sub });
   }
 
   /* ---------------- access token authentication ---------------- */
@@ -813,7 +822,7 @@ export class OAuthService {
     if (!payload) {
       return { ok: false, reason: 'invalid', description: 'Invalid or expired access token' };
     }
-    if (payload.aud !== this.resource || payload.sub !== 'admin') {
+    if (payload.aud !== this.resource || typeof payload.sub !== 'string' || payload.sub === '') {
       return { ok: false, reason: 'invalid', description: 'Invalid or expired access token' };
     }
     const scopes = splitScope(payload.scope);

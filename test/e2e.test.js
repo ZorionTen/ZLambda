@@ -13,14 +13,17 @@ import { CaddyClient, writeInitialConfig, spawnCaddy, stopCaddy } from '../src/c
 import { createStateStore } from '../src/state/index.js';
 import { ServiceManager } from '../src/service-manager.js';
 import { startControlServer } from '../src/control-server.js';
+import { AuthService, MemoryUserStore } from '../src/auth.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CADDY_BIN = path.join(ROOT_DIR, 'bin', 'caddy');
 const EGET_BIN = path.join(ROOT_DIR, 'bin', 'eget');
 const HAS_BINARIES = existsSync(CADDY_BIN) && existsSync(EGET_BIN);
 
-const ADMIN_SECRET = 'e2e-admin-secret-0123456789';
 const OAUTH_SECRET = 'e2e-oauth-secret-0123456789';
+const DATABASE_URL = 'postgres://e2e:placeholder@127.0.0.1:5432/zlambda';
+const E2E_USER_EMAIL = 'admin@example.com';
+const E2E_USER_PASSWORD = 'test-password-123';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -32,7 +35,9 @@ const server = http.createServer((req, res) => {
     path: req.url,
     version: process.env.APP_VERSION || null,
     prefix: req.headers['x-forwarded-prefix'] || null,
-    leakedAdmin: process.env.ADMIN_SECRET ?? null,
+    leakedOauth: process.env.OAUTH_SECRET ?? null,
+    leakedDatabase: process.env.DATABASE_URL ?? null,
+    leakedBootstrap: process.env.BOOTSTRAP_PASSWORD ?? null,
     leakedGithub: process.env.GITHUB_TOKEN ?? null,
   });
   res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -148,8 +153,19 @@ function makePkce() {
   return { verifier, challenge };
 }
 
+function decodeTokenPayload(token) {
+  const [body] = String(token).split('.');
+  return JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+}
+
+function cookiePairFromResponse(res) {
+  const setCookie = res.headers.get('set-cookie');
+  if (!setCookie) return null;
+  return setCookie.split(';')[0];
+}
+
 test(
-  'e2e: Caddy gateway, control plane, OAuth, MCP tools, restart and rehydration',
+  'e2e: Caddy gateway, cookie auth, control plane, OAuth consent, MCP tools, restart and rehydration',
   { skip: HAS_BINARIES ? false : 'bin/caddy or bin/eget missing; run npm run build' },
   async (t) => {
     const { publicPort, controlPort, caddyAdminPort, portStart } = await reservePorts();
@@ -160,7 +176,7 @@ test(
     const publicBase = `http://127.0.0.1:${publicPort}`;
 
     const config = loadConfig({
-      ADMIN_SECRET,
+      DATABASE_URL,
       OAUTH_SECRET,
       PORT: String(publicPort),
       CONTROL_PORT: String(controlPort),
@@ -200,6 +216,16 @@ test(
       },
     };
 
+    // Parent env includes decoy secrets to prove service processes never inherit them.
+    const serviceBaseEnv = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME || '/tmp',
+      OAUTH_SECRET: 'decoy-oauth-secret',
+      DATABASE_URL: 'postgres://decoy:decoy@127.0.0.1:5432/decoy',
+      BOOTSTRAP_PASSWORD: 'decoy-bootstrap-password',
+      GITHUB_TOKEN: 'ghp_decoy_token',
+    };
+
     const fakeDownloader = async ({ destDir }) => {
       await mkdir(destDir, { recursive: true });
       await writeFile(path.join(destDir, 'server.mjs'), SERVER_SOURCE, 'utf8');
@@ -210,6 +236,7 @@ test(
     let manager = null;
     let control = null;
     let store = null;
+    let auth = null;
 
     t.after(async () => {
       try {
@@ -219,6 +246,11 @@ test(
       }
       try {
         if (control) await control.close();
+      } catch {
+        // ignore
+      }
+      try {
+        if (auth) await auth.close();
       } catch {
         // ignore
       }
@@ -234,15 +266,37 @@ test(
       }
     });
 
-    const adminAuth = { Authorization: `Bearer ${config.adminSecret}` };
+    const makeManager = () => new ServiceManager({
+      config,
+      caddy,
+      store,
+      downloader: fakeDownloader,
+      logger,
+      baseEnv: serviceBaseEnv,
+    });
+
+    let sessionCookie = '';
+    const sessionTokenRing = [];
+    const accessTokenRing = [];
 
     async function publicJson(pathname, init = {}) {
       const res = await fetch(`${publicBase}${pathname}`, init);
       return readJsonResponse(res);
     }
 
-    async function adminJson(pathname, { method = 'GET', body, headers = {}, base = publicBase } = {}) {
-      const init = { method, headers: { ...adminAuth, ...headers } };
+    async function adminJson(pathname, {
+      method = 'GET',
+      body,
+      headers = {},
+      base = publicBase,
+      noOrigin = false,
+    } = {}) {
+      const init = { method, headers: { ...headers } };
+      if (sessionCookie) init.headers.Cookie = sessionCookie;
+      const hasOriginHeader = Object.keys(init.headers).some((k) => k.toLowerCase() === 'origin');
+      if (method !== 'GET' && method !== 'HEAD' && !noOrigin && !hasOriginHeader) {
+        init.headers.Origin = publicBase;
+      }
       if (body !== undefined) {
         init.body = JSON.stringify(body);
         init.headers['Content-Type'] = 'application/json';
@@ -251,46 +305,206 @@ test(
       return readJsonResponse(res);
     }
 
+    async function login(email, password, { origin = publicBase, omitOrigin = false, headers = {} } = {}) {
+      const reqHeaders = { 'Content-Type': 'application/json', ...headers };
+      if (!omitOrigin) reqHeaders.Origin = origin;
+      const out = await publicJson('/auth/login', {
+        method: 'POST',
+        headers: reqHeaders,
+        body: JSON.stringify({ email, password }),
+      });
+      return out;
+    }
+
     // ---------------- start the stack ----------------
     const configPath = await writeInitialConfig(config);
     caddyProc = await spawnCaddy({ config, configPath, logger });
     caddy = new CaddyClient({
       baseUrl: config.caddyAdminUrl,
-      adminSecret: config.adminSecret,
       controlPort: config.controlPort,
     });
     await caddy.waitReady(config.caddyReadyTimeoutMs);
     store = createStateStore(config, { logger });
-    manager = new ServiceManager({ config, caddy, store, downloader: fakeDownloader, logger });
-    control = await startControlServer({ config, manager, logger });
+    auth = new AuthService({ store: new MemoryUserStore(), logger });
+    await auth.init();
+    await auth.seedUser({ email: E2E_USER_EMAIL, password: E2E_USER_PASSWORD });
+    manager = makeManager();
+    control = await startControlServer({ config, manager, auth, logger });
     await caddy.ensureControlRoutes();
     const initialSummary = await manager.rehydrate();
     assert.deepEqual(initialSummary, { total: 0, restored: 0, failed: 0 });
 
-    // ---------------- 1. auth guard + UI through Caddy ----------------
+    // ---------------- 1. cookie auth + UI through Caddy ----------------
     {
       const noAuth = await fetch(`${publicBase}/_admin/routes`);
       assert.equal(noAuth.status, 401);
       const noAuthBody = await noAuth.json();
       assert.equal(noAuthBody.error, 'unauthorized');
+      assert.equal(noAuth.headers.get('x-content-type-options'), 'nosniff');
 
-      const wrongAuth = await fetch(`${publicBase}/_admin/routes`, {
-        headers: { Authorization: 'Bearer definitely-wrong-token' },
+      const bearerOnly = await fetch(`${publicBase}/_admin/routes`, {
+        headers: { Authorization: 'Bearer anything-at-all-0123456789' },
       });
-      assert.equal(wrongAuth.status, 401);
+      assert.equal(bearerOnly.status, 401);
+
+      const directNoAuth = await fetch(`http://127.0.0.1:${controlPort}/_admin/routes`);
+      assert.equal(directNoAuth.status, 401);
+      assert.equal((await directNoAuth.json()).error, 'unauthorized');
+
+      // Auth endpoint method/body validation.
+      const loginGet = await fetch(`${publicBase}/auth/login`);
+      assert.equal(loginGet.status, 405);
+      const badJsonLogin = await publicJson('/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: publicBase },
+        body: '{not json',
+      });
+      assert.equal(badJsonLogin.status, 400);
+      assert.equal(badJsonLogin.json.error, 'invalid_json');
+      const arrayLogin = await publicJson('/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: publicBase },
+        body: '[]',
+      });
+      assert.equal(arrayLogin.status, 400);
+      const unknownAuth = await publicJson('/auth/nope');
+      assert.equal(unknownAuth.status, 404);
+
+      // Wrong credentials return generic 401 with no cookie.
+      const wrongPassword = await login(E2E_USER_EMAIL, 'wrong-password-123');
+      assert.equal(wrongPassword.status, 401);
+      assert.deepEqual(wrongPassword.json, { error: 'invalid_credentials' });
+      assert.equal(wrongPassword.headers.get('set-cookie'), null);
+      const wrongEmail = await login('missing@example.com', E2E_USER_PASSWORD);
+      assert.equal(wrongEmail.status, 401);
+      assert.deepEqual(wrongEmail.json, { error: 'invalid_credentials' });
+
+      // Cross-origin login is rejected before touching credentials.
+      const crossOriginLogin = await login(E2E_USER_EMAIL, E2E_USER_PASSWORD, { origin: 'https://evil.example' });
+      assert.equal(crossOriginLogin.status, 403);
+      assert.deepEqual(crossOriginLogin.json, { error: 'cross_origin_request' });
+      assert.equal(crossOriginLogin.headers.get('set-cookie'), null);
+
+      // Missing Origin/Referer/Sec-Fetch-Site evidence fails closed.
+      const noOriginLogin = await login(E2E_USER_EMAIL, E2E_USER_PASSWORD, { omitOrigin: true });
+      assert.equal(noOriginLogin.status, 403);
+      assert.deepEqual(noOriginLogin.json, { error: 'cross_origin_request' });
+      assert.equal(noOriginLogin.headers.get('set-cookie'), null);
+
+      // Sec-Fetch-Site: cross-site without Origin is also rejected.
+      const crossSiteLogin = await login(E2E_USER_EMAIL, E2E_USER_PASSWORD, {
+        omitOrigin: true,
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+      });
+      assert.equal(crossSiteLogin.status, 403);
+      assert.deepEqual(crossSiteLogin.json, { error: 'cross_origin_request' });
+
+      const loginRes = await login(E2E_USER_EMAIL, E2E_USER_PASSWORD, { origin: publicBase });
+      assert.equal(loginRes.status, 200, loginRes.text);
+      assert.equal(loginRes.headers.get('cache-control'), 'no-store');
+      assert.equal(loginRes.headers.get('access-control-allow-origin'), null);
+      assert.equal(loginRes.json.ok, true);
+      assert.equal(loginRes.json.user.email, E2E_USER_EMAIL);
+      assert.equal(typeof loginRes.json.user.id, 'string');
+      const setCookie = loginRes.headers.get('set-cookie');
+      assert.ok(setCookie.startsWith('zsession='));
+      assert.ok(setCookie.includes('; Path=/'));
+      assert.ok(setCookie.includes('; HttpOnly'));
+      assert.ok(setCookie.includes('; SameSite=Lax'));
+      assert.ok(setCookie.includes('; Max-Age='));
+      assert.equal(setCookie.includes('; Secure'), false);
+      sessionCookie = cookiePairFromResponse(loginRes);
+      const sessionToken = sessionCookie.slice('zsession='.length);
+      assert.ok(sessionToken.length >= 40);
+      sessionTokenRing.push(sessionToken);
+
+      const me = await publicJson('/auth/me', { headers: { Cookie: sessionCookie } });
+      assert.equal(me.status, 200);
+      assert.equal(me.json.user.email, E2E_USER_EMAIL);
+      const meNoAuth = await publicJson('/auth/me');
+      assert.equal(meNoAuth.status, 401);
+      assert.equal(meNoAuth.json.error, 'unauthorized');
+      const meBadCookie = await publicJson('/auth/me', { headers: { Cookie: 'zsession=not-a-real-session-token' } });
+      assert.equal(meBadCookie.status, 401);
 
       const valid = await adminJson('/_admin/routes');
       assert.equal(valid.status, 200);
       assert.deepEqual(valid.json, { routes: [] });
       assert.equal(valid.headers.get('x-content-type-options'), 'nosniff');
+      const wrongCookie = await publicJson('/_admin/routes', {
+        headers: { Cookie: 'zsession=wrong-session-token-value' },
+      });
+      assert.equal(wrongCookie.status, 401);
 
-      const directNoAuth = await fetch(`http://127.0.0.1:${controlPort}/_admin/routes`);
-      assert.equal(directNoAuth.status, 401);
-      const directNoAuthBody = await directNoAuth.json();
-      assert.equal(directNoAuthBody.error, 'unauthorized');
-      const directWithAuth = await adminJson('/_admin/routes', { base: `http://127.0.0.1:${controlPort}` });
-      assert.equal(directWithAuth.status, 200);
-      assert.deepEqual(directWithAuth.json, { routes: [] });
+      const directWithCookie = await adminJson('/_admin/routes', { base: `http://127.0.0.1:${controlPort}` });
+      assert.equal(directWithCookie.status, 200);
+      assert.deepEqual(directWithCookie.json, { routes: [] });
+
+      // Cross-origin state-changing request with a valid cookie is rejected.
+      const crossOriginDeploy = await adminJson('/_admin/deploy', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' },
+        body: { route: '/evil', repo: 'owner/evil', startCmd: 'node server.mjs' },
+      });
+      assert.equal(crossOriginDeploy.status, 403);
+      assert.deepEqual(crossOriginDeploy.json, { error: 'cross_origin_request' });
+      const crossSiteDeploy = await adminJson('/_admin/deploy', {
+        method: 'POST',
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+        noOrigin: true,
+        body: { route: '/evil2', repo: 'owner/evil', startCmd: 'node server.mjs' },
+      });
+      assert.equal(crossSiteDeploy.status, 403);
+      const noEvidenceDeploy = await adminJson('/_admin/deploy', {
+        method: 'POST',
+        noOrigin: true,
+        body: { route: '/evil3', repo: 'owner/evil', startCmd: 'node server.mjs' },
+      });
+      assert.equal(noEvidenceDeploy.status, 403);
+      assert.deepEqual(noEvidenceDeploy.json, { error: 'cross_origin_request' });
+      const routesAfterCross = await adminJson('/_admin/routes');
+      assert.deepEqual(routesAfterCross.json, { routes: [] });
+
+      // Cross-origin / no-evidence logout is rejected; valid logout clears cookie and invalidates session.
+      const badLogout = await publicJson('/auth/logout', {
+        method: 'POST',
+        headers: { Cookie: sessionCookie, Origin: 'https://evil.example' },
+      });
+      assert.equal(badLogout.status, 403);
+      assert.equal((await publicJson('/auth/me', { headers: { Cookie: sessionCookie } })).status, 200);
+      const noEvidenceLogout = await publicJson('/auth/logout', {
+        method: 'POST',
+        headers: { Cookie: sessionCookie },
+      });
+      assert.equal(noEvidenceLogout.status, 403);
+      assert.deepEqual(noEvidenceLogout.json, { error: 'cross_origin_request' });
+      assert.equal((await publicJson('/auth/me', { headers: { Cookie: sessionCookie } })).status, 200);
+      // Sec-Fetch-Site: same-origin alone is accepted evidence.
+      const logout = await publicJson('/auth/logout', {
+        method: 'POST',
+        headers: { Cookie: sessionCookie, 'Sec-Fetch-Site': 'same-origin' },
+      });
+      assert.equal(logout.status, 200);
+      assert.deepEqual(logout.json, { ok: true });
+      const clearCookie = logout.headers.get('set-cookie');
+      assert.ok(clearCookie.startsWith('zsession=;'));
+      assert.ok(clearCookie.includes('Max-Age=0'));
+      assert.ok(clearCookie.includes('HttpOnly'));
+      assert.ok(clearCookie.includes('SameSite=Lax'));
+      const afterLogout = await publicJson('/_admin/routes', { headers: { Cookie: sessionCookie } });
+      assert.equal(afterLogout.status, 401);
+      const meAfterLogout = await publicJson('/auth/me', { headers: { Cookie: sessionCookie } });
+      assert.equal(meAfterLogout.status, 401);
+      sessionCookie = '';
+
+      // API-style login with explicit same-origin Origin works.
+      const relogin = await login(E2E_USER_EMAIL, E2E_USER_PASSWORD);
+      assert.equal(relogin.status, 200, relogin.text);
+      sessionCookie = cookiePairFromResponse(relogin);
+      sessionTokenRing.push(sessionCookie.slice('zsession='.length));
+      const reloginMe = await publicJson('/auth/me', { headers: { Cookie: sessionCookie } });
+      assert.equal(reloginMe.status, 200);
+      assert.equal(reloginMe.json.user.email, E2E_USER_EMAIL);
 
       const home = await fetch(`${publicBase}/`);
       assert.equal(home.status, 200);
@@ -318,6 +532,10 @@ test(
       assert.equal(traversalDirect.body.includes('loadConfig'), false);
       const encodedTraversal = await rawRequest(controlPort, { path: '/ui/%2e%2e%2fsrc%2findex.js' });
       assert.equal(encodedTraversal.status, 404);
+
+      // /auth/* must be reachable through Caddy's public proxy.
+      const loginViaCaddy = await fetch(`${publicBase}/auth/me`, { headers: { Cookie: sessionCookie } });
+      assert.equal(loginViaCaddy.status, 200);
     }
 
     // ---------------- 2. deploy app1 through Caddy ----------------
@@ -346,7 +564,9 @@ test(
         path: '/hello?x=1',
         version: 'v1',
         prefix: '/app1',
-        leakedAdmin: null,
+        leakedOauth: null,
+        leakedDatabase: null,
+        leakedBootstrap: null,
         leakedGithub: null,
       });
       const root = await publicJson('/app1');
@@ -407,8 +627,7 @@ test(
       assert.notEqual(restarted.pid, beforePid);
     }
 
-    // ---------------- 5. OAuth + MCP through Caddy ----------------
-    const accessTokenRing = [];
+    // ---------------- 5. OAuth consent + MCP through Caddy ----------------
     {
       const prm = await publicJson('/.well-known/oauth-protected-resource');
       assert.equal(prm.status, 200);
@@ -470,6 +689,7 @@ test(
         resource,
       };
 
+      // Signed-out consent page asks for account email/password, never an admin secret.
       const authorizeUrl = `${publicBase}/oauth/authorize?${new URLSearchParams(authParams)}`;
       const consent = await fetch(authorizeUrl, { redirect: 'manual' });
       assert.equal(consent.status, 200);
@@ -480,27 +700,77 @@ test(
       assert.ok(consentHtml.includes('mcp:deploy'));
       assert.ok(consentHtml.includes(resource));
       assert.ok(consentHtml.includes('action="/oauth/authorize"'));
+      assert.ok(consentHtml.includes('name="email"'));
+      assert.ok(consentHtml.includes('type="email"'));
+      assert.ok(consentHtml.includes('name="password"'));
+      assert.ok(consentHtml.includes('type="password"'));
+      assert.ok(consentHtml.includes('autocomplete="username"'));
+      assert.ok(consentHtml.includes('autocomplete="current-password"'));
+      assert.equal(consentHtml.includes('admin_secret'), false);
+      assert.equal(/admin[_ ]?secret/i.test(consentHtml), false);
       const csp = consent.headers.get('content-security-policy');
       assert.ok(csp.includes("default-src 'self'"));
       assert.ok(csp.includes("form-action 'self'"));
       assert.ok(csp.includes("script-src 'self'"));
 
-      const authorizePost = (secret) => fetch(`${publicBase}/oauth/authorize`, {
+      const authorizePost = (fields, { headers = {}, cookie } = {}) => fetch(`${publicBase}/oauth/authorize`, {
         method: 'POST',
         redirect: 'manual',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ ...authParams, decision: 'approve', admin_secret: secret }),
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: publicBase,
+          ...(cookie ? { Cookie: cookie } : {}),
+          ...headers,
+        },
+        body: new URLSearchParams({ ...authParams, ...fields }),
       });
 
-      const wrongSecret = await authorizePost('wrong-admin-secret');
-      assert.equal(wrongSecret.status, 401);
-      const wrongSecretHtml = await wrongSecret.text();
-      assert.ok(wrongSecretHtml.includes('ACCESS DENIED — INVALID ADMIN SECRET'));
-      assert.ok(wrongSecretHtml.includes('E2E Agent'));
-      assert.ok(wrongSecretHtml.includes(redirectUri));
+      // Missing credentials on approve re-renders with 401.
+      const noCreds = await authorizePost({ decision: 'approve' });
+      assert.equal(noCreds.status, 401);
+      const noCredsHtml = await noCreds.text();
+      assert.ok(noCredsHtml.includes('SIGN IN TO AUTHORIZE'));
+      assert.ok(noCredsHtml.includes('name="email"'));
+      assert.equal(noCredsHtml.includes('admin_secret'), false);
 
-      const approved = await authorizePost(config.adminSecret);
+      // Wrong password re-renders 401 with login error and no cookie.
+      const wrongConsent = await authorizePost({
+        decision: 'approve',
+        email: E2E_USER_EMAIL,
+        password: 'wrong-password-999',
+      });
+      assert.equal(wrongConsent.status, 401);
+      const wrongConsentHtml = await wrongConsent.text();
+      assert.ok(wrongConsentHtml.includes('ACCESS DENIED — INVALID EMAIL OR PASSWORD'));
+      assert.ok(wrongConsentHtml.includes('E2E Agent'));
+      assert.ok(wrongConsentHtml.includes(redirectUri));
+      assert.equal(wrongConsentHtml.includes('admin_secret'), false);
+      assert.equal(wrongConsent.headers.get('set-cookie'), null);
+
+      // Cross-origin consent POST is rejected.
+      const crossConsent = await authorizePost({
+        decision: 'approve',
+        email: E2E_USER_EMAIL,
+        password: E2E_USER_PASSWORD,
+      }, { headers: { Origin: 'https://evil.example' } });
+      assert.equal(crossConsent.status, 403);
+      const crossConsentBody = await crossConsent.text();
+      assert.equal(crossConsentBody.includes('cross_origin_request'), true);
+
+      // Correct credentials: 302 with code + new session cookie.
+      const approved = await authorizePost({
+        decision: 'approve',
+        email: E2E_USER_EMAIL,
+        password: E2E_USER_PASSWORD,
+      });
       assert.equal(approved.status, 302);
+      const consentSetCookie = approved.headers.get('set-cookie');
+      assert.ok(consentSetCookie && consentSetCookie.startsWith('zsession='));
+      assert.ok(consentSetCookie.includes('HttpOnly'));
+      assert.ok(consentSetCookie.includes('SameSite=Lax'));
+      assert.ok(consentSetCookie.includes('Max-Age='));
+      const consentCookie = cookiePairFromResponse(approved);
+      sessionTokenRing.push(consentCookie.slice('zsession='.length));
       const location = approved.headers.get('location');
       assert.ok(location.startsWith(redirectUri));
       const callback = new URL(location);
@@ -533,6 +803,8 @@ test(
       assert.equal(tokens.scope, 'mcp:deploy');
       assert.equal(typeof tokens.access_token, 'string');
       assert.equal(typeof tokens.refresh_token, 'string');
+      assert.equal(decodeTokenPayload(tokens.access_token).sub, E2E_USER_EMAIL);
+      assert.equal(decodeTokenPayload(tokens.refresh_token).sub, E2E_USER_EMAIL);
       accessTokenRing.push(tokens.access_token);
 
       // Code replay fails with 400 invalid_grant and no-store headers.
@@ -551,6 +823,51 @@ test(
       assert.equal(replay.json.error, 'invalid_grant');
       assert.equal(replay.headers.get('cache-control'), 'no-store');
       assert.equal(replay.headers.get('pragma'), 'no-cache');
+
+      // Signed-in consent (cookie only, no password fields) approves without re-login.
+      const { verifier: verifier2, challenge: challenge2 } = makePkce();
+      const signedInParams = {
+        ...authParams,
+        code_challenge: challenge2,
+        state: 'e2e-state-signed-in',
+      };
+      const signedInUrl = `${publicBase}/oauth/authorize?${new URLSearchParams(signedInParams)}`;
+      const signedInPage = await fetch(signedInUrl, { headers: { Cookie: consentCookie } });
+      assert.equal(signedInPage.status, 200);
+      const signedInHtml = await signedInPage.text();
+      assert.ok(signedInHtml.includes('SIGNED IN AS'));
+      assert.ok(signedInHtml.includes(E2E_USER_EMAIL));
+      assert.equal(signedInHtml.includes('name="email"'), false);
+      assert.equal(signedInHtml.includes('name="password"'), false);
+      assert.equal(signedInHtml.includes('admin_secret'), false);
+      const signedInPost = await fetch(`${publicBase}/oauth/authorize`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: publicBase,
+          Cookie: consentCookie,
+        },
+        body: new URLSearchParams({ ...signedInParams, decision: 'approve' }),
+      });
+      assert.equal(signedInPost.status, 302);
+      const signedInLoc = new URL(signedInPost.headers.get('location'));
+      assert.equal(signedInLoc.searchParams.get('state'), 'e2e-state-signed-in');
+      const code2 = signedInLoc.searchParams.get('code');
+      assert.equal(typeof code2, 'string');
+      const tokenRes2 = await publicJson('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: code2,
+          redirect_uri: redirectUri,
+          client_id: client.client_id,
+          code_verifier: verifier2,
+        }),
+      });
+      assert.equal(tokenRes2.status, 200, tokenRes2.text);
+      assert.equal(decodeTokenPayload(tokenRes2.json.access_token).sub, E2E_USER_EMAIL);
 
       async function mcpCall(token, message, extraHeaders = {}) {
         const headers = {
@@ -647,7 +964,7 @@ test(
       const metrics = await callTool(tokens.access_token, 'get_dashboard_metrics');
       assert.ok(metrics.totals && typeof metrics.totals.services === 'number');
 
-      // Refresh token rotation.
+      // Refresh token rotation preserves the user subject.
       const refreshRes = await publicJson('/oauth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -663,6 +980,8 @@ test(
       assert.equal(refreshed.scope, 'mcp:deploy');
       assert.notEqual(refreshed.access_token, tokens.access_token);
       assert.notEqual(refreshed.refresh_token, tokens.refresh_token);
+      assert.equal(decodeTokenPayload(refreshed.access_token).sub, E2E_USER_EMAIL);
+      assert.equal(decodeTokenPayload(refreshed.refresh_token).sub, E2E_USER_EMAIL);
       accessTokenRing.push(refreshed.access_token);
 
       const reuse = await publicJson('/oauth/token', {
@@ -707,7 +1026,7 @@ test(
       assert.equal(Boolean(app2Gone.json && app2Gone.json.version === 'v2'), false);
       assert.equal(app2Gone.text.includes('"v2"'), false);
 
-      // CORS on public endpoints, none on admin.
+      // CORS on public endpoints, none on admin/auth.
       const preflight = await fetch(`${publicBase}/mcp`, {
         method: 'OPTIONS',
         headers: {
@@ -722,20 +1041,20 @@ test(
       assert.ok(preflight.headers.get('access-control-allow-headers').toLowerCase().includes('authorization'));
       assert.equal(preflight.headers.get('access-control-max-age'), '600');
 
-      const adminOptions = await fetch(`${publicBase}/_admin/health`, { method: 'OPTIONS', headers: adminAuth });
-      assert.equal(adminOptions.status, 405);
+      const adminOptions = await fetch(`${publicBase}/_admin/health`, { method: 'OPTIONS' });
+      assert.equal(adminOptions.status, 401);
       assert.equal(adminOptions.headers.get('access-control-allow-origin'), null);
-      const adminOptionsNoAuth = await fetch(`${publicBase}/_admin/health`, { method: 'OPTIONS' });
-      assert.equal(adminOptionsNoAuth.status, 401);
-      assert.equal(adminOptionsNoAuth.headers.get('access-control-allow-origin'), null);
+      const adminOptionsAuthenticated = await adminJson('/_admin/health', { method: 'OPTIONS' });
+      assert.equal(adminOptionsAuthenticated.status, 405);
+      assert.equal(adminOptionsAuthenticated.headers.get('access-control-allow-origin'), null);
     }
 
     // ---------------- 6. rehydrate restores app1 ----------------
     {
       await manager.shutdown();
       await control.close();
-      manager = new ServiceManager({ config, caddy, store, downloader: fakeDownloader, logger });
-      control = await startControlServer({ config, manager, logger });
+      manager = makeManager();
+      control = await startControlServer({ config, manager, auth, logger });
       const summary = await manager.rehydrate();
       assert.equal(summary.total, 1);
       assert.equal(summary.restored, 1);
@@ -746,6 +1065,10 @@ test(
       const state = JSON.parse(await readFile(config.stateFile, 'utf8'));
       assert.equal(state.routes.length, 1);
       assert.equal(state.routes[0].route, '/app1');
+      // Existing session cookie remains valid after control server restart.
+      const me = await publicJson('/auth/me', { headers: { Cookie: sessionCookie } });
+      assert.equal(me.status, 200);
+      assert.equal(me.json.user.email, E2E_USER_EMAIL);
     }
 
     // ---------------- 7. admin DELETE + cap ----------------
@@ -774,6 +1097,7 @@ test(
       for (const slug of ['cap1', 'cap2', 'cap3']) {
         const res = await adminJson('/_admin/deploy', {
           method: 'POST',
+          headers: { Origin: publicBase },
           body: { route: `/${slug}`, repo: `owner/${slug}`, startCmd: 'node server.mjs', env: { APP_VERSION: 'v1' } },
         });
         assert.equal(res.status, 200, res.text);
@@ -801,10 +1125,13 @@ test(
       assert.equal(metrics.json.totals.running, 2);
     }
 
-    // Secrets and tokens must not appear in logs.
+    // Secrets, passwords, session tokens and OAuth tokens must not appear in logs.
     const allLogs = logLines.join('\n');
-    assert.equal(allLogs.includes(config.adminSecret), false);
     assert.equal(allLogs.includes(config.oauthSecret), false);
+    assert.equal(allLogs.includes(E2E_USER_PASSWORD), false);
+    for (const token of sessionTokenRing) {
+      assert.equal(allLogs.includes(token), false);
+    }
     for (const token of accessTokenRing) {
       assert.equal(allLogs.includes(token), false);
     }
