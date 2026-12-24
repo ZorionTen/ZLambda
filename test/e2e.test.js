@@ -21,7 +21,6 @@ const EGET_BIN = path.join(ROOT_DIR, 'bin', 'eget');
 const HAS_BINARIES = existsSync(CADDY_BIN) && existsSync(EGET_BIN);
 
 const OAUTH_SECRET = 'e2e-oauth-secret-0123456789';
-const DATABASE_URL = 'postgres://e2e:placeholder@127.0.0.1:5432/zlambda';
 const E2E_USER_EMAIL = 'admin@example.com';
 const E2E_USER_PASSWORD = 'test-password-123';
 
@@ -36,7 +35,7 @@ const server = http.createServer((req, res) => {
     version: process.env.APP_VERSION || null,
     prefix: req.headers['x-forwarded-prefix'] || null,
     leakedOauth: process.env.OAUTH_SECRET ?? null,
-    leakedDatabase: process.env.DATABASE_URL ?? null,
+    leakedGoogle: process.env.GOOGLE_SERVICE_ACCOUNT_JSON ?? null,
     leakedBootstrap: process.env.BOOTSTRAP_PASSWORD ?? null,
     leakedGithub: process.env.GITHUB_TOKEN ?? null,
   });
@@ -176,7 +175,6 @@ test(
     const publicBase = `http://127.0.0.1:${publicPort}`;
 
     const config = loadConfig({
-      DATABASE_URL,
       OAUTH_SECRET,
       PORT: String(publicPort),
       CONTROL_PORT: String(controlPort),
@@ -221,7 +219,8 @@ test(
       PATH: process.env.PATH,
       HOME: process.env.HOME || '/tmp',
       OAUTH_SECRET: 'decoy-oauth-secret',
-      DATABASE_URL: 'postgres://decoy:decoy@127.0.0.1:5432/decoy',
+      GOOGLE_SERVICE_ACCOUNT_JSON: '{"client_email":"decoy@example.com","private_key":"decoy"}',
+      GOOGLE_SHEET_ID: 'decoy-sheet-id',
       BOOTSTRAP_PASSWORD: 'decoy-bootstrap-password',
       GITHUB_TOKEN: 'ghp_decoy_token',
     };
@@ -565,7 +564,7 @@ test(
         version: 'v1',
         prefix: '/app1',
         leakedOauth: null,
-        leakedDatabase: null,
+        leakedGoogle: null,
         leakedBootstrap: null,
         leakedGithub: null,
       });

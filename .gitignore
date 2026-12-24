@@ -5,3 +5,5 @@ bin/
 .DS_Store
 coverage/
 tmp/
+
+.playwright-mcp/

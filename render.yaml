@@ -1,14 +1,9 @@
-databases:
-  - name: zlambda-db
-    databaseName: zlambda
-    plan: free
-
 services:
   - type: web
     name: zlambda
     runtime: node
     plan: free
-    buildCommand: npm ci --omit=dev && bash scripts/build.sh
+    buildCommand: bash scripts/build.sh
     startCommand: node src/index.js
     envVars:
       - key: PORT
@@ -27,7 +22,7 @@ services:
         sync: false
       - key: BOOTSTRAP_PASSWORD
         sync: false
-      - key: DATABASE_URL
-        fromDatabase:
-          name: zlambda-db
-          property: connectionString
+      - key: GOOGLE_SHEET_ID
+        sync: false
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false

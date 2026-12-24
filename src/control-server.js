@@ -5,7 +5,7 @@ import { AppError } from './errors.js';
 import { isPlainObject, normalizeRouteParam } from './validate.js';
 import { OAuthService, OAuthError } from './oauth.js';
 import { McpHandler } from './mcp.js';
-import { AuthService, PostgresUserStore } from './auth.js';
+import { createAuthService } from './auth.js';
 
 const CSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
@@ -169,10 +169,7 @@ function clientIp(req) {
 export function createControlServer({ config, manager, auth, oauth, mcp, logger = console } = {}) {
   if (!config) throw new Error('createControlServer requires config');
   if (!manager) throw new Error('createControlServer requires manager');
-  const authService = auth || new AuthService({
-    store: new PostgresUserStore({ connectionString: config.databaseUrl, logger }),
-    logger,
-  });
+  const authService = auth || createAuthService(config, { logger });
   const oauthService = oauth || new OAuthService({ config, logger });
   const mcpHandler = mcp || new McpHandler({ manager, logger });
   const log = (msg) => (logger.log || logger.info)?.call(logger, msg);
@@ -776,10 +773,7 @@ export async function startControlServer({ config, manager, auth, oauth, mcp, lo
   let authService = auth;
   let ownsAuth = false;
   if (!authService) {
-    authService = new AuthService({
-      store: new PostgresUserStore({ connectionString: config.databaseUrl, logger }),
-      logger,
-    });
+    authService = createAuthService(config, { logger });
     await authService.init();
     ownsAuth = true;
   }

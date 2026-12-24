@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseServiceAccountJson } from './auth.js';
 
 export const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -55,11 +56,6 @@ export function loadConfig(env = process.env) {
   const controlHost = '127.0.0.1';
   const caddyAdminHost = '127.0.0.1';
 
-  const databaseUrl = typeof env.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';
-  if (!/^postgres(?:ql)?:\/\//.test(databaseUrl)) {
-    throw new Error('DATABASE_URL is required (PostgreSQL connection string)');
-  }
-
   const oauthSecret = env.OAUTH_SECRET;
   if (typeof oauthSecret !== 'string' || oauthSecret.length < 16) {
     throw new Error('OAUTH_SECRET is required and must be at least 16 characters long');
@@ -97,6 +93,27 @@ export function loadConfig(env = process.env) {
     ? env.GIST_FILENAME.trim()
     : 'zlambda-state.json';
 
+  const googleSheetId = typeof env.GOOGLE_SHEET_ID === 'string' ? env.GOOGLE_SHEET_ID.trim() : '';
+  const googleServiceAccountJson = typeof env.GOOGLE_SERVICE_ACCOUNT_JSON === 'string'
+    ? env.GOOGLE_SERVICE_ACCOUNT_JSON.trim()
+    : '';
+  if ((googleSheetId !== '') !== (googleServiceAccountJson !== '')) {
+    throw new Error('GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON must be set together');
+  }
+  if (googleSheetId !== '') {
+    parseServiceAccountJson(googleServiceAccountJson);
+  }
+  const authBackend = googleSheetId !== '' && googleServiceAccountJson !== '' ? 'google-sheets' : 'file';
+  if (stateBackend === 'gist' && authBackend !== 'google-sheets') {
+    throw new Error('GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON are required when STATE_BACKEND=gist');
+  }
+  const googleSheetUsersTab = typeof env.GOOGLE_SHEET_USERS_TAB === 'string' && env.GOOGLE_SHEET_USERS_TAB.trim() !== ''
+    ? env.GOOGLE_SHEET_USERS_TAB.trim()
+    : 'Users';
+  const googleSheetSessionsTab = typeof env.GOOGLE_SHEET_SESSIONS_TAB === 'string' && env.GOOGLE_SHEET_SESSIONS_TAB.trim() !== ''
+    ? env.GOOGLE_SHEET_SESSIONS_TAB.trim()
+    : 'Sessions';
+
   const stateDir = typeof env.STATE_DIR === 'string' && env.STATE_DIR.trim() !== ''
     ? path.resolve(env.STATE_DIR)
     : DEFAULT_STATE_DIR;
@@ -107,6 +124,10 @@ export function loadConfig(env = process.env) {
   const stateFile = typeof env.STATE_FILE === 'string' && env.STATE_FILE.trim() !== ''
     ? path.resolve(env.STATE_FILE)
     : path.join(stateDir, 'state.json');
+
+  const authFile = typeof env.AUTH_FILE === 'string' && env.AUTH_FILE.trim() !== ''
+    ? path.resolve(env.AUTH_FILE)
+    : path.join(stateDir, 'auth.json');
 
   const portStart = parsePositiveInt('PORT_START', env.PORT_START, 3001, { min: 1, max: 65535 });
   const portEnd = parsePositiveInt('PORT_END', env.PORT_END, 3999, { min: 1, max: 65535 });
@@ -136,13 +157,18 @@ export function loadConfig(env = process.env) {
     caddyAdminHost,
     caddyAdminPort,
     caddyAdminUrl: `http://${caddyAdminHost}:${caddyAdminPort}`,
-    databaseUrl,
     publicUrl,
     oauthSecret,
     bootstrapEmail,
     bootstrapPassword,
     sessionCookieName,
     sessionTtlMs,
+    authBackend,
+    authFile,
+    googleSheetId,
+    googleServiceAccountJson,
+    googleSheetUsersTab,
+    googleSheetSessionsTab,
     githubToken,
     gistId,
     gistFilename,

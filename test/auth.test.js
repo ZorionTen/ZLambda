@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { AppError } from '../src/errors.js';
 import {
   AuthService,
+  FileAuthBackend,
+  JsonUserStore,
   MemoryUserStore,
-  PostgresUserStore,
+  createAuthService,
   hashPassword,
   verifyPassword,
   normalizeEmail,
@@ -351,73 +356,208 @@ test('MemoryUserStore supports seeded users and duplicate email errors', async (
   await store.close();
 });
 
-test('PostgresUserStore builds pool config and maps queries', async () => {
-  assert.throws(() => new PostgresUserStore({ connectionString: '' }), /connectionString/);
-  const store = new PostgresUserStore({
-    connectionString: 'postgres://user:pass@db.example:5432/zlambda?sslmode=require',
-    logger: quietLogger,
-    max: 2,
-  });
-  assert.equal(store.pool.options.max, 2);
-  assert.equal(store.pool.options.idleTimeoutMillis, 10000);
-  assert.equal(store.pool.options.connectionTimeoutMillis, 10000);
-  assert.equal(store.pool.options.ssl.rejectUnauthorized, false);
+function makeFileAuth(filePath, logger = quietLogger) {
+  const backend = new FileAuthBackend({ filePath, logger });
+  const store = new JsonUserStore({ backend, logger });
+  return new AuthService({ store, logger });
+}
 
-  const plain = new PostgresUserStore({ connectionString: 'postgres://user:pass@localhost:5432/zlambda', logger: quietLogger });
-  assert.equal(plain.pool.options.ssl, undefined);
-  const explicitFalse = new PostgresUserStore({
-    connectionString: 'postgres://user:pass@localhost:5432/zlambda?sslmode=require',
-    ssl: false,
-    logger: quietLogger,
-  });
-  assert.equal(explicitFalse.pool.options.ssl, false);
+test('FileAuthBackend + JsonUserStore persist users and sessions across restarts', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'zlambda-auth-file-'));
+  const filePath = path.join(dir, 'nested', 'auth.json');
+  try {
+    const auth1 = makeFileAuth(filePath);
+    await auth1.init();
+    const initialText = await readFile(filePath, 'utf8');
+    assert.equal(initialText.endsWith('\n'), true);
+    assert.deepEqual(JSON.parse(initialText), { version: 1, nextUserId: 1, users: [], sessions: [] });
 
-  const calls = [];
-  const rows = {
-    selectUser: [{ id: '5', email: 'pg@example.com', password_hash: 'hash' }],
-    selectSession: [{ token_hash: 'h'.repeat(64), expires_at: new Date(Date.now() + 60000), user_id: '5', email: 'pg@example.com' }],
-  };
-  store.pool = {
-    async query(sql, params) {
-      calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), params });
-      if (/^CREATE TABLE IF NOT EXISTS users/.test(sql.trim())) return { rows: [], rowCount: 0 };
-      if (/^CREATE TABLE IF NOT EXISTS sessions/.test(sql.trim())) return { rows: [], rowCount: 0 };
-      if (/^CREATE INDEX/.test(sql.trim())) return { rows: [], rowCount: 0 };
-      if (/^DELETE FROM sessions/.test(sql.trim())) return { rows: [], rowCount: 3 };
-      if (/^SELECT id, email, password_hash FROM users/.test(sql.trim())) return { rows: rows.selectUser, rowCount: 1 };
-      if (/^SELECT id, email FROM users/.test(sql.trim())) return { rows: [{ id: '5', email: 'pg@example.com' }], rowCount: 1 };
-      if (/^INSERT INTO users/.test(sql.trim())) return { rows: [{ id: '9', email: params[0] }], rowCount: 1 };
-      if (/^INSERT INTO sessions/.test(sql.trim())) return { rows: [], rowCount: 1 };
-      if (/^SELECT s\.token_hash/.test(sql.trim())) return { rows: rows.selectSession, rowCount: 1 };
-      if (/^DELETE FROM sessions WHERE token_hash/.test(sql.trim())) return { rows: [], rowCount: 1 };
-      return { rows: [], rowCount: 0 };
-    },
-    async end() {
-      calls.push({ sql: 'END', params: undefined });
-    },
-  };
-  await store.init();
-  const ddl = calls.map((c) => c.sql);
-  assert.ok(ddl.some((q) => q.includes('CREATE TABLE IF NOT EXISTS users')));
-  assert.ok(ddl.some((q) => q.includes('CREATE TABLE IF NOT EXISTS sessions')));
-  assert.ok(ddl.some((q) => q.includes('CREATE INDEX IF NOT EXISTS sessions_user_id_idx')));
-  assert.ok(ddl.some((q) => q.includes('CREATE INDEX IF NOT EXISTS sessions_expires_at_idx')));
+    const seeded = await auth1.seedUser({ email: ' User@Example.COM ', password: 'test-password-1' });
+    assert.equal(seeded.created, true);
+    assert.equal(seeded.user.email, 'user@example.com');
+    assert.equal(seeded.user.id, '1');
+    const login = await auth1.login('user@example.com', 'test-password-1', { ip: '198.51.100.1' });
 
-  const user = await store.findUserByEmail('PG@Example.com');
-  assert.deepEqual(user, { id: '5', email: 'pg@example.com', passwordHash: 'hash' });
-  const byId = await store.findUserById('5');
-  assert.deepEqual(byId, { id: '5', email: 'pg@example.com' });
-  const created = await store.createUser({ email: 'new@example.com', passwordHash: 'hash2' });
-  assert.deepEqual(created, { id: '9', email: 'new@example.com' });
+    const rawText = await readFile(filePath, 'utf8');
+    assert.equal(rawText.includes('test-password-1'), false);
+    const doc = JSON.parse(rawText);
+    assert.equal(doc.version, 1);
+    assert.equal(doc.nextUserId, 2);
+    assert.equal(doc.users.length, 1);
+    assert.equal(doc.users[0].id, '1');
+    assert.equal(doc.users[0].email, 'user@example.com');
+    assert.match(doc.users[0].passwordHash, /^scrypt\$16384\$8\$1\$/);
+    assert.ok(!Number.isNaN(Date.parse(doc.users[0].createdAt)));
+    assert.equal(doc.sessions.length, 1);
+    assert.equal(doc.sessions[0].tokenHash, crypto.createHash('sha256').update(login.token).digest('hex'));
+    assert.equal(doc.sessions[0].userId, '1');
+    assert.equal(doc.sessions[0].expiresAt, login.expiresAt);
+    assert.equal(rawText.includes(login.token), false);
 
-  await store.createSession({ tokenHash: 'h'.repeat(64), userId: '5', expiresAt: Date.now() + 60000 });
-  const session = await store.findSession('h'.repeat(64));
-  assert.equal(session.user.id, '5');
-  assert.equal(session.user.email, 'pg@example.com');
-  assert.ok(session.expiresAt instanceof Date);
-  await store.deleteSession('h'.repeat(64));
-  const removed = await store.deleteExpiredSessions();
-  assert.equal(removed, 3);
-  await store.close();
-  assert.equal(calls[calls.length - 1].sql, 'END');
+    // A fresh service/store instance from the same file authenticates the existing session.
+    const auth2 = makeFileAuth(filePath);
+    await auth2.init();
+    assert.deepEqual(await auth2.authenticateSession(login.token), { id: '1', email: 'user@example.com' });
+    const login2 = await auth2.login('user@example.com', 'test-password-1', { ip: '198.51.100.2' });
+    assert.equal(login2.user.email, 'user@example.com');
+    assert.equal(JSON.parse(await readFile(filePath, 'utf8')).nextUserId, 2);
+
+    // Bootstrapping an existing email across restart never overwrites the password.
+    const reseed = await auth2.seedUser({ email: 'user@example.com', password: 'another-password-2' });
+    assert.equal(reseed.created, false);
+    await assert.rejects(
+      () => auth2.login('user@example.com', 'another-password-2', { ip: '198.51.100.3' }),
+      assertAppError(401, 'invalid_credentials'),
+    );
+
+    await auth2.logout(login.token);
+    const auth3 = makeFileAuth(filePath);
+    await auth3.init();
+    assert.equal(await auth3.authenticateSession(login.token), null);
+    assert.ok(await auth3.authenticateSession(login2.token));
+    await auth3.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('JsonUserStore prunes expired sessions, rejects duplicates and bad files', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'zlambda-auth-json-'));
+  const filePath = path.join(dir, 'auth.json');
+  try {
+    const nowRef = { value: Date.now() };
+    const backend = new FileAuthBackend({ filePath, logger: quietLogger });
+    const store = new JsonUserStore({ backend, logger: quietLogger, now: () => nowRef.value });
+    await store.init();
+
+    const created = await store.createUser({ email: ' A@B.COM ', passwordHash: 'scrypt$placeholder' });
+    assert.deepEqual(created, { id: '1', email: 'a@b.com' });
+    assert.equal((await store.findUserByEmail('A@b.com')).passwordHash, 'scrypt$placeholder');
+    assert.deepEqual(await store.findUserById('1'), { id: '1', email: 'a@b.com' });
+    await assert.rejects(
+      () => store.createUser({ email: 'a@b.com', passwordHash: 'other' }),
+      (err) => err.code === '23505',
+    );
+    assert.equal((await readFile(filePath, 'utf8')).includes('"users"'), true);
+
+    const tokenA = 'a'.repeat(64);
+    const tokenB = 'b'.repeat(64);
+    await store.createSession({ tokenHash: tokenA, userId: '1', expiresAt: nowRef.value + 1000 });
+    const found = await store.findSession(tokenA);
+    assert.equal(found.tokenHash, tokenA);
+    assert.ok(found.expiresAt instanceof Date);
+    assert.deepEqual(found.user, { id: '1', email: 'a@b.com' });
+
+    // Lazy expiry deletes the session row and persists the removal.
+    nowRef.value += 2000;
+    assert.equal(await store.findSession(tokenA), null);
+    let doc = JSON.parse(await readFile(filePath, 'utf8'));
+    assert.deepEqual(doc.sessions, []);
+
+    // Expired sessions are also pruned during init().
+    await store.createSession({ tokenHash: tokenB, userId: '1', expiresAt: nowRef.value + 500 });
+    nowRef.value += 1000;
+    const store2 = new JsonUserStore({ backend, logger: quietLogger, now: () => nowRef.value });
+    await store2.init();
+    assert.equal(await store2.findSession(tokenB), null);
+    doc = JSON.parse(await readFile(filePath, 'utf8'));
+    assert.deepEqual(doc.sessions, []);
+
+    // deleteSession is a no-op for unknown tokens.
+    await store2.deleteSession('missing-token-hash');
+    assert.equal(await store2.deleteExpiredSessions(), 0);
+    await store2.createSession({ tokenHash: tokenA, userId: '1', expiresAt: nowRef.value - 1 });
+    assert.equal(await store2.deleteExpiredSessions(), 1);
+    assert.equal(JSON.parse(await readFile(filePath, 'utf8')).sessions.length, 0);
+
+    // Corrupted JSON fails clearly.
+    const badJsonPath = path.join(dir, 'bad-json.json');
+    await writeFile(badJsonPath, '{not json', 'utf8');
+    await assert.rejects(
+      () => new JsonUserStore({
+        backend: new FileAuthBackend({ filePath: badJsonPath, logger: quietLogger }),
+        logger: quietLogger,
+      }).init(),
+      /Invalid auth file/,
+    );
+    const badShapePath = path.join(dir, 'bad-shape.json');
+    await writeFile(badShapePath, JSON.stringify({ version: 2, users: [], sessions: [] }), 'utf8');
+    await assert.rejects(
+      () => new JsonUserStore({
+        backend: new FileAuthBackend({ filePath: badShapePath, logger: quietLogger }),
+        logger: quietLogger,
+      }).init(),
+      /Invalid auth database/,
+    );
+    await writeFile(badShapePath, JSON.stringify({ version: 1, users: {}, sessions: [] }), 'utf8');
+    await assert.rejects(
+      () => new JsonUserStore({
+        backend: new FileAuthBackend({ filePath: badShapePath, logger: quietLogger }),
+        logger: quietLogger,
+      }).init(),
+      /Invalid auth database/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('JsonUserStore serializes concurrent logins and logouts without losing sessions', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'zlambda-auth-concurrent-'));
+  const filePath = path.join(dir, 'auth.json');
+  try {
+    const auth = makeFileAuth(filePath);
+    await auth.init();
+    await auth.seedUser({ email: 'user@example.com', password: 'test-password-1' });
+    const logins = await Promise.all(
+      Array.from({ length: 5 }, (_, i) => auth.login('user@example.com', 'test-password-1', {
+        ip: `198.51.100.${i + 10}`,
+      })),
+    );
+    assert.equal(new Set(logins.map((l) => l.token)).size, 5);
+
+    const authAfter = makeFileAuth(filePath);
+    await authAfter.init();
+    for (const login of logins) {
+      assert.deepEqual(await authAfter.authenticateSession(login.token), { id: '1', email: 'user@example.com' });
+    }
+
+    await Promise.all([
+      auth.logout(logins[0].token),
+      auth.logout(logins[1].token),
+    ]);
+    const authFinal = makeFileAuth(filePath);
+    await authFinal.init();
+    assert.equal(await authFinal.authenticateSession(logins[0].token), null);
+    assert.equal(await authFinal.authenticateSession(logins[1].token), null);
+    for (const login of logins.slice(2)) {
+      assert.ok(await authFinal.authenticateSession(login.token));
+    }
+    const doc = JSON.parse(await readFile(filePath, 'utf8'));
+    assert.equal(doc.sessions.length, 3);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('createAuthService builds a file-backed AuthService', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'zlambda-auth-factory-'));
+  const filePath = path.join(dir, 'auth.json');
+  try {
+    const service = createAuthService({
+      authBackend: 'file',
+      authFile: filePath,
+      sessionTtlMs: 3600000,
+    }, { logger: quietLogger });
+    assert.ok(service instanceof AuthService);
+    await service.init();
+    const seeded = await service.seedUser({ email: 'factory@example.com', password: 'test-password-1' });
+    assert.equal(seeded.created, true);
+    const login = await service.login('factory@example.com', 'test-password-1', { ip: '198.51.100.90' });
+    assert.equal(login.user.email, 'factory@example.com');
+    assert.equal(await service.authenticateSession(login.token).then((u) => u.email), 'factory@example.com');
+    await service.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

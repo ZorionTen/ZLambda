@@ -3,7 +3,7 @@ import { CaddyClient, writeInitialConfig, spawnCaddy, stopCaddy } from './caddy.
 import { createStateStore } from './state/index.js';
 import { ServiceManager } from './service-manager.js';
 import { startControlServer } from './control-server.js';
-import { AuthService, PostgresUserStore } from './auth.js';
+import { createAuthService } from './auth.js';
 
 async function main() {
   const logger = console;
@@ -76,10 +76,7 @@ async function main() {
     });
     await caddy.waitReady(config.caddyReadyTimeoutMs);
 
-    auth = new AuthService({
-      store: new PostgresUserStore({ connectionString: config.databaseUrl, logger }),
-      logger,
-    });
+    auth = createAuthService(config, { logger });
     await auth.init();
     if (config.bootstrapEmail && config.bootstrapPassword) {
       const seeded = await auth.seedUser({

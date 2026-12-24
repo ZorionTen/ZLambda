@@ -65,7 +65,8 @@ test('buildServiceEnv keeps only allowlisted host vars and hides secrets', () =>
     TMPDIR: '/tmp/x',
     SSL_CERT_FILE: '/etc/ssl/cert.pem',
     LD_LIBRARY_PATH: '/opt/lib',
-    DATABASE_URL: 'postgres://user:pass@localhost:5432/test',
+    GOOGLE_SERVICE_ACCOUNT_JSON: '{"client_email":"decoy@example.com","private_key":"decoy"}',
+    GOOGLE_SHEET_ID: 'decoy-sheet-id',
     BOOTSTRAP_PASSWORD: 'super-secret-bootstrap',
     OAUTH_SECRET: 'super-secret-oauth',
     GITHUB_TOKEN: 'ghp_secret',
@@ -89,7 +90,8 @@ test('buildServiceEnv keeps only allowlisted host vars and hides secrets', () =>
     HOSTNAME: '127.0.0.1',
     BIND_HOST: '127.0.0.1',
   });
-  assert.equal('DATABASE_URL' in env, false);
+  assert.equal('GOOGLE_SERVICE_ACCOUNT_JSON' in env, false);
+  assert.equal('GOOGLE_SHEET_ID' in env, false);
   assert.equal('BOOTSTRAP_PASSWORD' in env, false);
   assert.equal('OAUTH_SECRET' in env, false);
   assert.equal('GITHUB_TOKEN' in env, false);
@@ -471,7 +473,12 @@ function makeConfig(dir, overrides = {}) {
     restartMaxDelayMs: 200,
     downloadTimeoutMs: 5000,
     caddyReadyTimeoutMs: 5000,
-    databaseUrl: 'postgres://user:pass@localhost:5432/test',
+    authBackend: 'file',
+    authFile: path.join(dir, 'state', 'auth.json'),
+    googleSheetId: '',
+    googleServiceAccountJson: '',
+    googleSheetUsersTab: 'Users',
+    googleSheetSessionsTab: 'Sessions',
     oauthSecret: 'y'.repeat(20),
     bootstrapEmail: '',
     bootstrapPassword: '',

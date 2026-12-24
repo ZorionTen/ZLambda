@@ -4,11 +4,19 @@ import path from 'node:path';
 import { loadConfig, ROOT_DIR } from '../src/config.js';
 
 const OAUTH_SECRET = 'test-oauth-secret-1234567890';
-const DATABASE_URL = 'postgres://user:pass@localhost:5432/test';
+const SERVICE_ACCOUNT = JSON.stringify({
+  client_email: 'zlambda-auth@example.iam.gserviceaccount.com',
+  private_key: 'test-placeholder-private-key',
+});
+const SERVICE_ACCOUNT_B64 = Buffer.from(SERVICE_ACCOUNT, 'utf8').toString('base64');
 const fileEnv = (overrides = {}) => ({
   STATE_BACKEND: 'file',
-  DATABASE_URL,
   OAUTH_SECRET,
+  ...overrides,
+});
+const googleEnv = (overrides = {}) => ({
+  GOOGLE_SHEET_ID: 'placeholder-sheet-id',
+  GOOGLE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT,
   ...overrides,
 });
 
@@ -22,12 +30,17 @@ test('loadConfig returns documented defaults for file backend', () => {
   assert.equal(config.caddyAdminHost, '127.0.0.1');
   assert.equal(config.caddyAdminPort, 2019);
   assert.equal(config.caddyAdminUrl, 'http://127.0.0.1:2019');
-  assert.equal(config.databaseUrl, DATABASE_URL);
   assert.equal(config.oauthSecret, OAUTH_SECRET);
   assert.equal(config.bootstrapEmail, '');
   assert.equal(config.bootstrapPassword, '');
   assert.equal(config.sessionCookieName, 'zsession');
   assert.equal(config.sessionTtlMs, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(config.authBackend, 'file');
+  assert.equal(config.authFile, '/tmp/zlambda/auth.json');
+  assert.equal(config.googleSheetId, '');
+  assert.equal(config.googleServiceAccountJson, '');
+  assert.equal(config.googleSheetUsersTab, 'Users');
+  assert.equal(config.googleSheetSessionsTab, 'Sessions');
   assert.equal('adminSecret' in config, false);
   assert.equal(config.publicUrl, 'http://127.0.0.1:10000');
   assert.equal(config.githubToken, '');
@@ -52,28 +65,14 @@ test('loadConfig returns documented defaults for file backend', () => {
   assert.equal(config.restartMaxDelayMs, 30000);
 });
 
-test('loadConfig requires a PostgreSQL DATABASE_URL', () => {
-  assert.throws(() => loadConfig({ STATE_BACKEND: 'file', OAUTH_SECRET }), /DATABASE_URL is required \(PostgreSQL connection string\)/);
-  for (const bad of ['', '   ', 'mysql://user:pass@localhost/db', 'http://localhost:5432', 'postgres:/x', null, 123]) {
-    assert.throws(
-      () => loadConfig({ STATE_BACKEND: 'file', OAUTH_SECRET, DATABASE_URL: bad }),
-      /DATABASE_URL is required \(PostgreSQL connection string\)/,
-      `DATABASE_URL=${JSON.stringify(bad)}`,
-    );
-  }
-  assert.doesNotThrow(() => loadConfig(fileEnv()));
-  assert.equal(loadConfig(fileEnv({ DATABASE_URL: 'postgresql://u:p@h:5432/db' })).databaseUrl, 'postgresql://u:p@h:5432/db');
-  assert.equal(loadConfig(fileEnv({ DATABASE_URL: '  postgres://u:p@h/db  ' })).databaseUrl, 'postgres://u:p@h/db');
-});
-
 test('loadConfig requires OAUTH_SECRET with at least 16 characters', () => {
   assert.throws(
-    () => loadConfig({ STATE_BACKEND: 'file', DATABASE_URL }),
+    () => loadConfig({ STATE_BACKEND: 'file' }),
     /OAUTH_SECRET is required and must be at least 16 characters long/,
   );
   for (const bad of ['', 'short', 'x'.repeat(15), null, 12345]) {
     assert.throws(
-      () => loadConfig({ STATE_BACKEND: 'file', DATABASE_URL, OAUTH_SECRET: bad }),
+      () => loadConfig({ STATE_BACKEND: 'file', OAUTH_SECRET: bad }),
       /OAUTH_SECRET is required and must be at least 16 characters long/,
       `OAUTH_SECRET=${JSON.stringify(bad)}`,
     );
@@ -138,14 +137,113 @@ test('loadConfig parses SESSION_TTL_MS', () => {
   }
 });
 
-test('loadConfig defaults to gist backend and requires GITHUB_TOKEN there', () => {
-  assert.throws(() => loadConfig({ DATABASE_URL, OAUTH_SECRET }), /GITHUB_TOKEN/);
-  assert.throws(() => loadConfig({ DATABASE_URL, OAUTH_SECRET, STATE_BACKEND: 'gist' }), /GITHUB_TOKEN/);
-  const config = loadConfig({ DATABASE_URL, OAUTH_SECRET, GITHUB_TOKEN: 'ghp_example' });
+test('loadConfig resolves authFile and Google Sheets tab names', () => {
+  assert.equal(
+    loadConfig(fileEnv({ STATE_DIR: '/tmp/custom-state' })).authFile,
+    '/tmp/custom-state/auth.json',
+  );
+  assert.equal(
+    loadConfig(fileEnv({ STATE_DIR: '/tmp/custom-state', AUTH_FILE: '/var/lib/zlambda-auth.json' })).authFile,
+    '/var/lib/zlambda-auth.json',
+  );
+  assert.equal(
+    loadConfig(fileEnv({ STATE_DIR: '/tmp/custom-state', AUTH_FILE: '   ' })).authFile,
+    '/tmp/custom-state/auth.json',
+  );
+  assert.equal(
+    loadConfig(fileEnv({ STATE_DIR: '/tmp/custom-state', AUTH_FILE: 'relative-auth.json' })).authFile,
+    path.resolve('relative-auth.json'),
+  );
+  const customTabs = loadConfig(fileEnv(googleEnv({
+    GOOGLE_SHEET_USERS_TAB: '  Accounts ',
+    GOOGLE_SHEET_SESSIONS_TAB: '  Logins ',
+  })));
+  assert.equal(customTabs.googleSheetUsersTab, 'Accounts');
+  assert.equal(customTabs.googleSheetSessionsTab, 'Logins');
+  const defaultTabs = loadConfig(fileEnv(googleEnv({
+    GOOGLE_SHEET_USERS_TAB: ' ',
+    GOOGLE_SHEET_SESSIONS_TAB: '',
+  })));
+  assert.equal(defaultTabs.googleSheetUsersTab, 'Users');
+  assert.equal(defaultTabs.googleSheetSessionsTab, 'Sessions');
+});
+
+test('loadConfig validates Google Sheets auth configuration', () => {
+  const config = loadConfig(fileEnv(googleEnv()));
+  assert.equal(config.authBackend, 'google-sheets');
+  assert.equal(config.googleSheetId, 'placeholder-sheet-id');
+  assert.equal(config.googleServiceAccountJson, SERVICE_ACCOUNT);
+
+  const b64 = loadConfig(fileEnv(googleEnv({ GOOGLE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT_B64 })));
+  assert.equal(b64.authBackend, 'google-sheets');
+
+  for (const env of [
+    { GOOGLE_SHEET_ID: 'placeholder-sheet-id' },
+    { GOOGLE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT },
+    { GOOGLE_SHEET_ID: 'placeholder-sheet-id', GOOGLE_SERVICE_ACCOUNT_JSON: '' },
+    { GOOGLE_SHEET_ID: '   ', GOOGLE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT },
+  ]) {
+    assert.throws(
+      () => loadConfig(fileEnv(env)),
+      /GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON must be set together/,
+      JSON.stringify(Object.keys(env)),
+    );
+  }
+
+  for (const bad of [
+    'not json or base64',
+    '{}',
+    JSON.stringify({ client_email: 'a@b.c' }),
+    JSON.stringify({ private_key: 'key' }),
+    JSON.stringify({ client_email: 'a@b.c', private_key: '   ' }),
+    Buffer.from('{"bad":true}', 'utf8').toString('base64'),
+    '[]',
+  ]) {
+    assert.throws(
+      () => loadConfig(fileEnv({ GOOGLE_SHEET_ID: 'sheet', GOOGLE_SERVICE_ACCOUNT_JSON: bad })),
+      /GOOGLE_SERVICE_ACCOUNT_JSON/,
+      bad.slice(0, 40),
+    );
+  }
+  // Errors must never echo the supplied credential material.
+  let caught;
+  try {
+    loadConfig(fileEnv({
+      GOOGLE_SHEET_ID: 'sheet',
+      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ private_key: 'SUPER-SECRET-KEY' }),
+    }));
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught);
+  assert.equal(caught.message.includes('SUPER-SECRET-KEY'), false);
+});
+
+test('loadConfig defaults to gist backend and requires GITHUB_TOKEN and Google Sheets auth there', () => {
+  assert.throws(() => loadConfig({ OAUTH_SECRET }), /GITHUB_TOKEN/);
+  assert.throws(() => loadConfig({ OAUTH_SECRET, STATE_BACKEND: 'gist' }), /GITHUB_TOKEN/);
+  const config = loadConfig({ OAUTH_SECRET, GITHUB_TOKEN: 'ghp_example', ...googleEnv() });
   assert.equal(config.stateBackend, 'gist');
   assert.equal(config.githubToken, 'ghp_example');
-  assert.equal(loadConfig({ ...fileEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_ID: 'abc123', GIST_FILENAME: 'x.json' }).gistId, 'abc123');
-  assert.equal(loadConfig({ ...fileEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_FILENAME: 'x.json' }).gistFilename, 'x.json');
+  assert.equal(config.authBackend, 'google-sheets');
+
+  assert.throws(
+    () => loadConfig({ OAUTH_SECRET, GITHUB_TOKEN: 'ghp_example' }),
+    /GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON are required when STATE_BACKEND=gist/,
+  );
+  assert.throws(
+    () => loadConfig({ OAUTH_SECRET, STATE_BACKEND: 'gist', GITHUB_TOKEN: 'ghp_example', GOOGLE_SHEET_ID: 'sheet' }),
+    /GOOGLE_SERVICE_ACCOUNT_JSON/,
+  );
+
+  assert.equal(
+    loadConfig({ ...fileEnv(), ...googleEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_ID: 'abc123', GIST_FILENAME: 'x.json' }).gistId,
+    'abc123',
+  );
+  assert.equal(
+    loadConfig({ ...fileEnv(), ...googleEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_FILENAME: 'x.json' }).gistFilename,
+    'x.json',
+  );
   assert.throws(() => loadConfig(fileEnv({ STATE_BACKEND: 'mongo' })), /STATE_BACKEND/);
 });
 
@@ -224,6 +322,7 @@ test('loadConfig accepts valid numeric overrides', () => {
   assert.equal(config.restartMaxDelayMs, 1000);
   assert.equal(config.stateDir, '/tmp/zlambda-state');
   assert.equal(config.stateFile, '/tmp/zlambda-state/state.json');
+  assert.equal(config.authFile, '/tmp/zlambda-state/auth.json');
   assert.equal(config.servicesDir, '/tmp/zlambda-services');
   assert.equal(config.githubToken, 'token');
 });
