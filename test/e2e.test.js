@@ -1,0 +1,812 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { loadConfig } from '../src/config.js';
+import { CaddyClient, writeInitialConfig, spawnCaddy, stopCaddy } from '../src/caddy.js';
+import { createStateStore } from '../src/state/index.js';
+import { ServiceManager } from '../src/service-manager.js';
+import { startControlServer } from '../src/control-server.js';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CADDY_BIN = path.join(ROOT_DIR, 'bin', 'caddy');
+const EGET_BIN = path.join(ROOT_DIR, 'bin', 'eget');
+const HAS_BINARIES = existsSync(CADDY_BIN) && existsSync(EGET_BIN);
+
+const ADMIN_SECRET = 'e2e-admin-secret-0123456789';
+const OAUTH_SECRET = 'e2e-oauth-secret-0123456789';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const SERVER_SOURCE = `import http from 'node:http';
+const port = Number(process.env.PORT);
+const host = process.env.HOST || '127.0.0.1';
+const server = http.createServer((req, res) => {
+  const body = JSON.stringify({
+    path: req.url,
+    version: process.env.APP_VERSION || null,
+    prefix: req.headers['x-forwarded-prefix'] || null,
+    leakedAdmin: process.env.ADMIN_SECRET ?? null,
+    leakedGithub: process.env.GITHUB_TOKEN ?? null,
+  });
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(body);
+});
+server.listen(port, host, () => console.log('fake ready'));
+`;
+
+function listenServer(server, port) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
+  });
+}
+
+async function getFreePort() {
+  const srv = net.createServer();
+  await listenServer(srv, 0);
+  const { port } = srv.address();
+  await new Promise((resolve) => srv.close(resolve));
+  return port;
+}
+
+async function reservePorts() {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const servers = [];
+    try {
+      const base = await getFreePort();
+      if (base + 3 > 65535) continue;
+      for (let i = 0; i < 4; i += 1) {
+        const s = net.createServer();
+        await listenServer(s, base + i);
+        servers.push(s);
+      }
+      const picked = [];
+      while (picked.length < 3) {
+        const p = await getFreePort();
+        if (p >= base && p <= base + 3) continue;
+        if (picked.includes(p)) continue;
+        const s = net.createServer();
+        await listenServer(s, p);
+        servers.push(s);
+        picked.push(p);
+      }
+      return { publicPort: picked[0], controlPort: picked[1], caddyAdminPort: picked[2], portStart: base };
+    } catch {
+      // retry
+    } finally {
+      await Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))));
+    }
+  }
+  throw new Error('Could not reserve free ports for e2e test');
+}
+
+async function rawRequest(port, { method = 'GET', path: reqPath, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: reqPath, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function readJsonResponse(res) {
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  return { res, status: res.status, headers: res.headers, text, json };
+}
+
+async function waitFor(fn, { timeoutMs = 10000, intervalMs = 100, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  for (;;) {
+    try {
+      const value = await fn();
+      if (value) return value;
+      lastError = null;
+    } catch (err) {
+      if (err && err.fatal) throw err;
+      lastError = err;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms${lastError ? `: ${lastError.message}` : ''}`);
+    }
+    await sleep(intervalMs);
+  }
+}
+
+function makePkce() {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+}
+
+test(
+  'e2e: Caddy gateway, control plane, OAuth, MCP tools, restart and rehydration',
+  { skip: HAS_BINARIES ? false : 'bin/caddy or bin/eget missing; run npm run build' },
+  async (t) => {
+    const { publicPort, controlPort, caddyAdminPort, portStart } = await reservePorts();
+    const tmpBase = existsSync('/tmp/opencode') ? '/tmp/opencode' : os.tmpdir();
+    const tmpDir = await mkdtemp(path.join(tmpBase, 'zlambda-e2e-'));
+    const stateDir = path.join(tmpDir, 'state');
+    const servicesDir = path.join(tmpDir, 'services');
+    const publicBase = `http://127.0.0.1:${publicPort}`;
+
+    const config = loadConfig({
+      ADMIN_SECRET,
+      OAUTH_SECRET,
+      PORT: String(publicPort),
+      CONTROL_PORT: String(controlPort),
+      CADDY_ADMIN_PORT: String(caddyAdminPort),
+      STATE_BACKEND: 'file',
+      STATE_FILE: path.join(stateDir, 'state.json'),
+      STATE_DIR: stateDir,
+      SERVICES_DIR: servicesDir,
+      CADDY_BIN,
+      EGET_BIN,
+      PUBLIC_URL: publicBase,
+      PORT_START: String(portStart),
+      PORT_END: String(portStart + 3),
+      MAX_SERVICES: '3',
+      HEALTH_TIMEOUT_MS: '5000',
+      HEALTH_INTERVAL_MS: '100',
+      STOP_GRACE_MS: '1000',
+      RESTART_BASE_DELAY_MS: '100',
+      RESTART_MAX_DELAY_MS: '500',
+      DOWNLOAD_TIMEOUT_MS: '10000',
+      CADDY_READY_TIMEOUT_MS: '10000',
+    });
+
+    const logLines = [];
+    const logger = {
+      log: (...args) => {
+        logLines.push(args.join(' '));
+        if (logLines.length > 4000) logLines.shift();
+      },
+      error: (...args) => {
+        logLines.push(args.join(' '));
+        if (logLines.length > 4000) logLines.shift();
+      },
+      warn: (...args) => {
+        logLines.push(args.join(' '));
+        if (logLines.length > 4000) logLines.shift();
+      },
+    };
+
+    const fakeDownloader = async ({ destDir }) => {
+      await mkdir(destDir, { recursive: true });
+      await writeFile(path.join(destDir, 'server.mjs'), SERVER_SOURCE, 'utf8');
+    };
+
+    let caddyProc = null;
+    let caddy = null;
+    let manager = null;
+    let control = null;
+    let store = null;
+
+    t.after(async () => {
+      try {
+        if (manager) await manager.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        if (control) await control.close();
+      } catch {
+        // ignore
+      }
+      try {
+        await stopCaddy(caddyProc, { timeoutMs: 3000, logger: { log() {}, error() {}, warn() {} } });
+      } catch {
+        // ignore
+      }
+      try {
+        await rm(tmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    });
+
+    const adminAuth = { Authorization: `Bearer ${config.adminSecret}` };
+
+    async function publicJson(pathname, init = {}) {
+      const res = await fetch(`${publicBase}${pathname}`, init);
+      return readJsonResponse(res);
+    }
+
+    async function adminJson(pathname, { method = 'GET', body, headers = {}, base = publicBase } = {}) {
+      const init = { method, headers: { ...adminAuth, ...headers } };
+      if (body !== undefined) {
+        init.body = JSON.stringify(body);
+        init.headers['Content-Type'] = 'application/json';
+      }
+      const res = await fetch(`${base}${pathname}`, init);
+      return readJsonResponse(res);
+    }
+
+    // ---------------- start the stack ----------------
+    const configPath = await writeInitialConfig(config);
+    caddyProc = await spawnCaddy({ config, configPath, logger });
+    caddy = new CaddyClient({
+      baseUrl: config.caddyAdminUrl,
+      adminSecret: config.adminSecret,
+      controlPort: config.controlPort,
+    });
+    await caddy.waitReady(config.caddyReadyTimeoutMs);
+    store = createStateStore(config, { logger });
+    manager = new ServiceManager({ config, caddy, store, downloader: fakeDownloader, logger });
+    control = await startControlServer({ config, manager, logger });
+    await caddy.ensureControlRoutes();
+    const initialSummary = await manager.rehydrate();
+    assert.deepEqual(initialSummary, { total: 0, restored: 0, failed: 0 });
+
+    // ---------------- 1. auth guard + UI through Caddy ----------------
+    {
+      const noAuth = await fetch(`${publicBase}/_admin/routes`);
+      assert.equal(noAuth.status, 401);
+      const noAuthBody = await noAuth.json();
+      assert.equal(noAuthBody.error, 'unauthorized');
+
+      const wrongAuth = await fetch(`${publicBase}/_admin/routes`, {
+        headers: { Authorization: 'Bearer definitely-wrong-token' },
+      });
+      assert.equal(wrongAuth.status, 401);
+
+      const valid = await adminJson('/_admin/routes');
+      assert.equal(valid.status, 200);
+      assert.deepEqual(valid.json, { routes: [] });
+      assert.equal(valid.headers.get('x-content-type-options'), 'nosniff');
+
+      const directNoAuth = await fetch(`http://127.0.0.1:${controlPort}/_admin/routes`);
+      assert.equal(directNoAuth.status, 401);
+      const directNoAuthBody = await directNoAuth.json();
+      assert.equal(directNoAuthBody.error, 'unauthorized');
+      const directWithAuth = await adminJson('/_admin/routes', { base: `http://127.0.0.1:${controlPort}` });
+      assert.equal(directWithAuth.status, 200);
+      assert.deepEqual(directWithAuth.json, { routes: [] });
+
+      const home = await fetch(`${publicBase}/`);
+      assert.equal(home.status, 200);
+      assert.match(home.headers.get('content-type'), /^text\/html/);
+      const homeHtml = await home.text();
+      assert.ok(homeHtml.includes('ZLAMBDA'));
+      assert.ok(home.headers.get('content-security-policy').includes("frame-ancestors 'none'"));
+      assert.equal(home.headers.get('x-frame-options'), 'DENY');
+
+      const appJs = await fetch(`${publicBase}/ui/app.js`);
+      assert.equal(appJs.status, 200);
+      assert.match(appJs.headers.get('content-type'), /javascript/);
+      const appJsText = await appJs.text();
+      assert.ok(appJsText.includes('ZLAMBDA'));
+
+      const traversal = await rawRequest(publicPort, { path: '/ui/../src/index.js' });
+      assert.equal(traversal.body.includes('loadConfig'), false);
+      assert.equal(traversal.body.includes('createControlServer'), false);
+      assert.ok(
+        traversal.status === 404 || traversal.body.trim() === '',
+        `unexpected traversal response ${traversal.status}: ${traversal.body.slice(0, 80)}`,
+      );
+      const traversalDirect = await rawRequest(controlPort, { path: '/ui/../src/index.js' });
+      assert.equal(traversalDirect.status, 404);
+      assert.equal(traversalDirect.body.includes('loadConfig'), false);
+      const encodedTraversal = await rawRequest(controlPort, { path: '/ui/%2e%2e%2fsrc%2findex.js' });
+      assert.equal(encodedTraversal.status, 404);
+    }
+
+    // ---------------- 2. deploy app1 through Caddy ----------------
+    const app1Def = (env) => ({
+      route: '/app1',
+      repo: 'owner/repo',
+      tag: 'latest',
+      asset: 'linux-amd64',
+      startCmd: 'node server.mjs',
+      env,
+    });
+    let firstRoute;
+    {
+      const deploy = await adminJson('/_admin/deploy', { method: 'POST', body: app1Def({ APP_VERSION: 'v1' }) });
+      assert.equal(deploy.status, 200, deploy.text);
+      firstRoute = deploy.json.route;
+      assert.equal(firstRoute.route, '/app1');
+      assert.equal(firstRoute.status, 'running');
+      assert.ok(Number.isInteger(firstRoute.port));
+      assert.ok(firstRoute.pid > 0);
+      assert.equal(firstRoute.env.APP_VERSION, 'v1');
+
+      const hello = await publicJson('/app1/hello?x=1');
+      assert.equal(hello.status, 200, hello.text);
+      assert.deepEqual(hello.json, {
+        path: '/hello?x=1',
+        version: 'v1',
+        prefix: '/app1',
+        leakedAdmin: null,
+        leakedGithub: null,
+      });
+      const root = await publicJson('/app1');
+      assert.equal(root.status, 200);
+      assert.equal(root.json.path, '/');
+      assert.equal(root.json.version, 'v1');
+
+      const state = JSON.parse(await readFile(config.stateFile, 'utf8'));
+      assert.equal(state.version, 1);
+      assert.equal(state.routes.length, 1);
+      assert.equal(state.routes[0].route, '/app1');
+      assert.equal(state.routes[0].env.APP_VERSION, 'v1');
+    }
+
+    // ---------------- 3. replace app1 with v2 ----------------
+    let secondRoute;
+    {
+      const deploy = await adminJson('/_admin/deploy', { method: 'POST', body: app1Def({ APP_VERSION: 'v2' }) });
+      assert.equal(deploy.status, 200, deploy.text);
+      secondRoute = deploy.json.route;
+      assert.equal(secondRoute.route, '/app1');
+      assert.equal(secondRoute.status, 'running');
+      assert.notEqual(secondRoute.port, firstRoute.port);
+
+      const root = await publicJson('/app1/');
+      assert.equal(root.status, 200);
+      assert.equal(root.json.version, 'v2');
+      await assert.rejects(() => fetch(`http://127.0.0.1:${firstRoute.port}/`));
+
+      const state = JSON.parse(await readFile(config.stateFile, 'utf8'));
+      assert.equal(state.routes.length, 1);
+      assert.equal(state.routes[0].route, '/app1');
+      assert.equal(state.routes[0].env.APP_VERSION, 'v2');
+      assert.equal(state.routes[0].port, undefined);
+
+      const routes = await adminJson('/_admin/routes');
+      assert.equal(routes.status, 200);
+      assert.equal(routes.json.routes.length, 1);
+      assert.equal(routes.json.routes[0].port, secondRoute.port);
+      assert.equal(routes.json.routes[0].env.APP_VERSION, 'v2');
+    }
+
+    // ---------------- 4. auto-restart after SIGKILL ----------------
+    {
+      const beforePid = secondRoute.pid;
+      process.kill(-beforePid, 'SIGKILL');
+      const restarted = await waitFor(async () => {
+        const routes = await adminJson('/_admin/routes');
+        if (routes.status !== 200 || !routes.json) return false;
+        const entry = routes.json.routes.find((r) => r.route === '/app1');
+        if (!entry || entry.restarts < 1) return false;
+        if (entry.status !== 'running' || !entry.pid || entry.pid === beforePid) return false;
+        const root = await publicJson('/app1/');
+        if (root.status !== 200 || !root.json || root.json.version !== 'v2') return false;
+        return entry;
+      }, { timeoutMs: 8000, intervalMs: 100, label: 'service auto-restart' });
+      assert.ok(restarted.restarts >= 1);
+      assert.notEqual(restarted.pid, beforePid);
+    }
+
+    // ---------------- 5. OAuth + MCP through Caddy ----------------
+    const accessTokenRing = [];
+    {
+      const prm = await publicJson('/.well-known/oauth-protected-resource');
+      assert.equal(prm.status, 200);
+      assert.equal(prm.json.resource, `${publicBase}/mcp`);
+      assert.deepEqual(prm.json.authorization_servers, [publicBase]);
+      assert.ok(prm.json.scopes_supported.includes('mcp:deploy'));
+      assert.equal(prm.headers.get('access-control-allow-origin'), '*');
+      assert.ok(prm.headers.get('cache-control').includes('max-age=300'));
+      const prmMcp = await publicJson('/.well-known/oauth-protected-resource/mcp');
+      assert.equal(prmMcp.status, 200);
+      assert.equal(prmMcp.json.resource, `${publicBase}/mcp`);
+
+      const asm = await publicJson('/.well-known/oauth-authorization-server');
+      assert.equal(asm.status, 200);
+      assert.equal(asm.json.issuer, publicBase);
+      assert.equal(asm.json.authorization_endpoint, `${publicBase}/oauth/authorize`);
+      assert.equal(asm.json.token_endpoint, `${publicBase}/oauth/token`);
+      assert.equal(asm.json.registration_endpoint, `${publicBase}/oauth/register`);
+      assert.deepEqual(asm.json.code_challenge_methods_supported, ['S256']);
+      assert.deepEqual(asm.json.response_types_supported, ['code']);
+      assert.ok(asm.json.grant_types_supported.includes('authorization_code'));
+      assert.ok(asm.json.grant_types_supported.includes('refresh_token'));
+      assert.ok(asm.json.token_endpoint_auth_methods_supported.includes('none'));
+      const asmMcp = await publicJson('/.well-known/oauth-authorization-server/mcp');
+      assert.equal(asmMcp.status, 200);
+      assert.equal(asmMcp.json.issuer, publicBase);
+
+      const redirectUri = 'http://127.0.0.1:9/callback';
+      const dcr = await publicJson('/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'E2E Agent',
+          redirect_uris: [redirectUri],
+          token_endpoint_auth_method: 'none',
+        }),
+      });
+      assert.equal(dcr.status, 201, dcr.text);
+      assert.equal(dcr.headers.get('access-control-allow-origin'), '*');
+      const client = dcr.json;
+      assert.equal(typeof client.client_id, 'string');
+      assert.equal(client.client_name, 'E2E Agent');
+      assert.deepEqual(client.redirect_uris, [redirectUri]);
+      assert.equal(client.token_endpoint_auth_method, 'none');
+      assert.equal(client.scope, 'mcp:deploy');
+      assert.equal('client_secret' in client, false);
+
+      const { verifier, challenge } = makePkce();
+      const state = 'e2e-state';
+      const resource = `${publicBase}/mcp`;
+      const authParams = {
+        response_type: 'code',
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        scope: 'mcp:deploy',
+        state,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        resource,
+      };
+
+      const authorizeUrl = `${publicBase}/oauth/authorize?${new URLSearchParams(authParams)}`;
+      const consent = await fetch(authorizeUrl, { redirect: 'manual' });
+      assert.equal(consent.status, 200);
+      assert.match(consent.headers.get('content-type'), /^text\/html/);
+      const consentHtml = await consent.text();
+      assert.ok(consentHtml.includes('E2E Agent'));
+      assert.ok(consentHtml.includes(redirectUri));
+      assert.ok(consentHtml.includes('mcp:deploy'));
+      assert.ok(consentHtml.includes(resource));
+      assert.ok(consentHtml.includes('action="/oauth/authorize"'));
+      const csp = consent.headers.get('content-security-policy');
+      assert.ok(csp.includes("default-src 'self'"));
+      assert.ok(csp.includes("form-action 'self'"));
+      assert.ok(csp.includes("script-src 'self'"));
+
+      const authorizePost = (secret) => fetch(`${publicBase}/oauth/authorize`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ ...authParams, decision: 'approve', admin_secret: secret }),
+      });
+
+      const wrongSecret = await authorizePost('wrong-admin-secret');
+      assert.equal(wrongSecret.status, 401);
+      const wrongSecretHtml = await wrongSecret.text();
+      assert.ok(wrongSecretHtml.includes('ACCESS DENIED — INVALID ADMIN SECRET'));
+      assert.ok(wrongSecretHtml.includes('E2E Agent'));
+      assert.ok(wrongSecretHtml.includes(redirectUri));
+
+      const approved = await authorizePost(config.adminSecret);
+      assert.equal(approved.status, 302);
+      const location = approved.headers.get('location');
+      assert.ok(location.startsWith(redirectUri));
+      const callback = new URL(location);
+      assert.equal(callback.searchParams.get('state'), state);
+      assert.equal(callback.searchParams.get('iss'), publicBase);
+      const code = callback.searchParams.get('code');
+      assert.equal(typeof code, 'string');
+      assert.ok(code.length > 20);
+
+      const tokenRes = await publicJson('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: redirectUri,
+          client_id: client.client_id,
+          code_verifier: verifier,
+          resource,
+        }),
+      });
+      assert.equal(tokenRes.status, 200, tokenRes.text);
+      assert.match(tokenRes.headers.get('content-type'), /^application\/json/);
+      assert.equal(tokenRes.headers.get('cache-control'), 'no-store');
+      assert.equal(tokenRes.headers.get('pragma'), 'no-cache');
+      assert.equal(tokenRes.headers.get('access-control-allow-origin'), '*');
+      const tokens = tokenRes.json;
+      assert.equal(tokens.token_type, 'Bearer');
+      assert.equal(tokens.expires_in, 3600);
+      assert.equal(tokens.scope, 'mcp:deploy');
+      assert.equal(typeof tokens.access_token, 'string');
+      assert.equal(typeof tokens.refresh_token, 'string');
+      accessTokenRing.push(tokens.access_token);
+
+      // Code replay fails with 400 invalid_grant and no-store headers.
+      const replay = await publicJson('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: redirectUri,
+          client_id: client.client_id,
+          code_verifier: verifier,
+        }),
+      });
+      assert.equal(replay.status, 400);
+      assert.equal(replay.json.error, 'invalid_grant');
+      assert.equal(replay.headers.get('cache-control'), 'no-store');
+      assert.equal(replay.headers.get('pragma'), 'no-cache');
+
+      async function mcpCall(token, message, extraHeaders = {}) {
+        const headers = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...extraHeaders,
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch(`${publicBase}/mcp`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(message),
+        });
+        return readJsonResponse(res);
+      }
+      let rpcId = 0;
+      async function callTool(token, name, args = {}) {
+        rpcId += 1;
+        const out = await mcpCall(token, {
+          jsonrpc: '2.0',
+          id: rpcId,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        });
+        assert.equal(out.status, 200, `tools/call ${name} status ${out.status}: ${out.text}`);
+        assert.ok(out.json && out.json.result, `tools/call ${name} missing result: ${out.text}`);
+        assert.notEqual(out.json.result.isError, true, `tools/call ${name} tool error: ${out.text}`);
+        return JSON.parse(out.json.result.content[0].text);
+      }
+
+      const init = await mcpCall(tokens.access_token, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '1.0' } },
+      });
+      assert.equal(init.status, 200, init.text);
+      assert.equal(init.headers.get('access-control-allow-origin'), '*');
+      assert.equal(init.headers.get('mcp-protocol-version'), '2025-06-18');
+      assert.equal(init.json.jsonrpc, '2.0');
+      assert.equal(init.json.id, 1);
+      assert.equal(init.json.result.protocolVersion, '2025-06-18');
+      assert.equal(init.json.result.serverInfo.name, 'zlambda');
+      assert.deepEqual(init.json.result.capabilities, { tools: { listChanged: false } });
+      assert.equal(typeof init.json.result.instructions, 'string');
+
+      const note = await mcpCall(tokens.access_token, { jsonrpc: '2.0', method: 'notifications/initialized' });
+      assert.equal(note.status, 202);
+      assert.equal(note.text, '');
+
+      const list = await mcpCall(tokens.access_token, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+      assert.equal(list.status, 200);
+      assert.deepEqual(
+        list.json.result.tools.map((tool) => tool.name).sort(),
+        ['delete_service', 'deploy_service', 'get_dashboard_metrics', 'get_deployment', 'list_services'],
+      );
+
+      const jobSnapshot = await callTool(tokens.access_token, 'deploy_service', {
+        route: '/app2',
+        repo: 'owner/two',
+        tag: 'latest',
+        asset: 'linux-amd64',
+        startCmd: 'node server.mjs',
+        env: { APP_VERSION: 'v2' },
+      });
+      assert.equal(typeof jobSnapshot.jobId, 'string');
+      assert.equal(jobSnapshot.route, '/app2');
+      assert.equal(jobSnapshot.status, 'queued');
+
+      const finishedJob = await waitFor(async () => {
+        const job = await callTool(tokens.access_token, 'get_deployment', { jobId: jobSnapshot.jobId });
+        if (job.status === 'succeeded') return job;
+        if (job.status === 'failed') {
+          const err = new Error(`deploy job failed: ${job.error}`);
+          err.fatal = true;
+          throw err;
+        }
+        return false;
+      }, { timeoutMs: 10000, intervalMs: 150, label: 'app2 deploy job' });
+      assert.equal(finishedJob.service.route, '/app2');
+      assert.equal(finishedJob.service.status, 'running');
+
+      const app2Root = await publicJson('/app2/');
+      assert.equal(app2Root.status, 200, app2Root.text);
+      assert.equal(app2Root.json.version, 'v2');
+      assert.equal(app2Root.json.prefix, '/app2');
+      assert.equal(app2Root.json.path, '/');
+
+      const listed = await callTool(tokens.access_token, 'list_services');
+      const listedRoutes = listed.routes.map((r) => r.route).sort();
+      assert.ok(listedRoutes.includes('/app1'));
+      assert.ok(listedRoutes.includes('/app2'));
+
+      const metrics = await callTool(tokens.access_token, 'get_dashboard_metrics');
+      assert.ok(metrics.totals && typeof metrics.totals.services === 'number');
+
+      // Refresh token rotation.
+      const refreshRes = await publicJson('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: tokens.refresh_token,
+          client_id: client.client_id,
+        }),
+      });
+      assert.equal(refreshRes.status, 200, refreshRes.text);
+      const refreshed = refreshRes.json;
+      assert.equal(refreshed.token_type, 'Bearer');
+      assert.equal(refreshed.scope, 'mcp:deploy');
+      assert.notEqual(refreshed.access_token, tokens.access_token);
+      assert.notEqual(refreshed.refresh_token, tokens.refresh_token);
+      accessTokenRing.push(refreshed.access_token);
+
+      const reuse = await publicJson('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: tokens.refresh_token,
+          client_id: client.client_id,
+        }),
+      });
+      assert.equal(reuse.status, 400);
+      assert.equal(reuse.json.error, 'invalid_grant');
+
+      const newAccess = refreshed.access_token;
+
+      const missingToken = await mcpCall(null, { jsonrpc: '2.0', id: 3, method: 'ping' });
+      assert.equal(missingToken.status, 401);
+      const missingWww = missingToken.headers.get('www-authenticate');
+      assert.ok(missingWww.includes(`resource_metadata="${publicBase}/.well-known/oauth-protected-resource"`));
+      assert.equal(missingToken.json.error, 'invalid_token');
+
+      const badToken = await mcpCall('not-a-real-token', { jsonrpc: '2.0', id: 3, method: 'ping' });
+      assert.equal(badToken.status, 401);
+      const badWww = badToken.headers.get('www-authenticate');
+      assert.ok(badWww.includes('error="invalid_token"'));
+      assert.ok(badWww.includes('resource_metadata='));
+
+      const unknownTool = await mcpCall(newAccess, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'nonexistent_tool', arguments: {} },
+      });
+      assert.equal(unknownTool.status, 200);
+      assert.equal(unknownTool.json.error.code, -32602);
+      assert.match(unknownTool.json.error.message, /Unknown tool/);
+
+      const deleted = await callTool(newAccess, 'delete_service', { route: '/app2' });
+      assert.deepEqual(deleted, { deleted: true, route: '/app2' });
+      const app2Gone = await publicJson('/app2/x');
+      assert.equal(Boolean(app2Gone.json && app2Gone.json.version === 'v2'), false);
+      assert.equal(app2Gone.text.includes('"v2"'), false);
+
+      // CORS on public endpoints, none on admin.
+      const preflight = await fetch(`${publicBase}/mcp`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://example.test',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'authorization, content-type',
+        },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+      assert.ok(preflight.headers.get('access-control-allow-methods').includes('POST'));
+      assert.ok(preflight.headers.get('access-control-allow-headers').toLowerCase().includes('authorization'));
+      assert.equal(preflight.headers.get('access-control-max-age'), '600');
+
+      const adminOptions = await fetch(`${publicBase}/_admin/health`, { method: 'OPTIONS', headers: adminAuth });
+      assert.equal(adminOptions.status, 405);
+      assert.equal(adminOptions.headers.get('access-control-allow-origin'), null);
+      const adminOptionsNoAuth = await fetch(`${publicBase}/_admin/health`, { method: 'OPTIONS' });
+      assert.equal(adminOptionsNoAuth.status, 401);
+      assert.equal(adminOptionsNoAuth.headers.get('access-control-allow-origin'), null);
+    }
+
+    // ---------------- 6. rehydrate restores app1 ----------------
+    {
+      await manager.shutdown();
+      await control.close();
+      manager = new ServiceManager({ config, caddy, store, downloader: fakeDownloader, logger });
+      control = await startControlServer({ config, manager, logger });
+      const summary = await manager.rehydrate();
+      assert.equal(summary.total, 1);
+      assert.equal(summary.restored, 1);
+      assert.equal(summary.failed, 0);
+      const root = await publicJson('/app1/');
+      assert.equal(root.status, 200, root.text);
+      assert.equal(root.json.version, 'v2');
+      const state = JSON.parse(await readFile(config.stateFile, 'utf8'));
+      assert.equal(state.routes.length, 1);
+      assert.equal(state.routes[0].route, '/app1');
+    }
+
+    // ---------------- 7. admin DELETE + cap ----------------
+    {
+      const deleted = await adminJson('/_admin/routes/app1', { method: 'DELETE' });
+      assert.equal(deleted.status, 200, deleted.text);
+      assert.deepEqual(deleted.json, { deleted: true, route: '/app1' });
+
+      const state = JSON.parse(await readFile(config.stateFile, 'utf8'));
+      assert.deepEqual(state.routes, []);
+      const gone = await publicJson('/app1/');
+      assert.equal(Boolean(gone.json && gone.json.version === 'v2'), false);
+      assert.equal(gone.text.includes('"v2"'), false);
+      await assert.rejects(() => access(path.join(servicesDir, 'app1')));
+
+      const second = await adminJson('/_admin/routes/app1', { method: 'DELETE' });
+      assert.equal(second.status, 404);
+      assert.ok(second.json && typeof second.json.error === 'string');
+
+      const routes = await adminJson('/_admin/routes');
+      assert.deepEqual(routes.json, { routes: [] });
+
+      const badDelete = await adminJson('/_admin/routes/foo/bar', { method: 'DELETE' });
+      assert.equal(badDelete.status, 400);
+
+      for (const slug of ['cap1', 'cap2', 'cap3']) {
+        const res = await adminJson('/_admin/deploy', {
+          method: 'POST',
+          body: { route: `/${slug}`, repo: `owner/${slug}`, startCmd: 'node server.mjs', env: { APP_VERSION: 'v1' } },
+        });
+        assert.equal(res.status, 200, res.text);
+        assert.equal(res.json.route.status, 'running');
+      }
+      const overLimit = await adminJson('/_admin/deploy', {
+        method: 'POST',
+        body: { route: '/cap4', repo: 'owner/cap4', startCmd: 'node server.mjs' },
+      });
+      assert.equal(overLimit.status, 409);
+      assert.match(overLimit.json.error, /limit/i);
+
+      const encodedDelete = await adminJson('/_admin/routes/%2Fcap1', { method: 'DELETE' });
+      assert.equal(encodedDelete.status, 200, encodedDelete.text);
+      assert.deepEqual(encodedDelete.json, { deleted: true, route: '/cap1' });
+      const listed = await adminJson('/_admin/routes');
+      assert.deepEqual(listed.json.routes.map((r) => r.route).sort(), ['/cap2', '/cap3']);
+
+      const health = await adminJson('/_admin/health');
+      assert.equal(health.status, 200);
+      assert.deepEqual(health.json, { ok: true });
+      const metrics = await adminJson('/_admin/metrics');
+      assert.equal(metrics.status, 200);
+      assert.equal(metrics.json.totals.services, 2);
+      assert.equal(metrics.json.totals.running, 2);
+    }
+
+    // Secrets and tokens must not appear in logs.
+    const allLogs = logLines.join('\n');
+    assert.equal(allLogs.includes(config.adminSecret), false);
+    assert.equal(allLogs.includes(config.oauthSecret), false);
+    for (const token of accessTokenRing) {
+      assert.equal(allLogs.includes(token), false);
+    }
+  },
+);

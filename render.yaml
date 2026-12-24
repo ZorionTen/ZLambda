@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: zlambda
+    runtime: node
+    plan: free
+    buildCommand: bash scripts/build.sh
+    startCommand: node src/index.js
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: STATE_BACKEND
+        value: gist
+      - key: MAX_SERVICES
+        value: "8"
+      - key: ADMIN_SECRET
+        generateValue: true
+      - key: OAUTH_SECRET
+        generateValue: true
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GIST_ID
+        sync: false

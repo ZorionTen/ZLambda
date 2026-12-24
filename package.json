@@ -1,0 +1,16 @@
+{
+  "name": "zlambda",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Dynamic GitHub release gateway for Render Free",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "build": "bash scripts/build.sh",
+    "test": "node --test --test-concurrency=1"
+  },
+  "license": "MIT"
+}
