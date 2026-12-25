@@ -355,6 +355,42 @@ test('FirestoreClient refreshes token once on 401, retries 429 and keeps errors 
   assert.equal(tokenError.message.includes('eyJ'), false);
 });
 
+test('FirestoreClient.commit normalizes document URLs to Firestore resource names', async () => {
+  const { json } = makeServiceAccount();
+  const tokenUri = 'https://oauth.example.test/token';
+  let commitBody = null;
+  const fetchImpl = async (url, options = {}) => {
+    if (url === tokenUri) return fakeResponse(200, { access_token: 'tok-commit', expires_in: 3600 });
+    const u = new URL(url);
+    if ((options.method || 'GET') === 'POST' && u.pathname.endsWith('/documents:commit')) {
+      commitBody = JSON.parse(options.body);
+      return fakeResponse(200, { writeResults: [{}] });
+    }
+    return fakeResponse(500, { error: { message: 'unexpected', status: 'INTERNAL' } });
+  };
+  const client = new FirestoreClient({
+    serviceAccountJson: json,
+    projectId: 'zlambda-test',
+    databaseId: '(default)',
+    logger: quietLogger,
+    fetchImpl,
+    tokenUri,
+  });
+  const urlName = client.docName('zdb_demo__notes/abc123');
+  assert.match(urlName, /^https:\/\/firestore\.googleapis\.com\//);
+  await client.commit([
+    { update: { name: urlName, fields: { title: { stringValue: 'x' } } }, currentDocument: { exists: false } },
+    { delete: urlName },
+    { delete: 'projects/zlambda-test/databases/(default)/documents/other/id' },
+  ]);
+  assert.equal(
+    commitBody.writes[0].update.name,
+    'projects/zlambda-test/databases/(default)/documents/zdb_demo__notes/abc123',
+  );
+  assert.equal(commitBody.writes[1].delete, 'projects/zlambda-test/databases/(default)/documents/zdb_demo__notes/abc123');
+  assert.equal(commitBody.writes[2].delete, 'projects/zlambda-test/databases/(default)/documents/other/id');
+});
+
 test('FirestoreClient reports request telemetry via onRequest (excluding OAuth token calls)', async () => {
   const { json, publicKey } = makeServiceAccount();
   const tokenUri = 'https://oauth.example.test/token';

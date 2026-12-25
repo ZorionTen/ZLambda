@@ -436,7 +436,25 @@ export class FirestoreClient {
   async commit(writes) {
     if (!Array.isArray(writes)) throw new TypeError('commit writes must be an array');
     if (writes.length === 0) return { writeResults: [] };
-    return this.request('POST', `${this.dbBase}/documents:commit`, { writes });
+    // REST Document.name values are resource names, not URLs. Callers may pass
+    // docName() URLs, so normalize those to projects/.../documents/... names.
+    const urlPrefix = `${this.docsBase}/`;
+    const resourcePrefix = `projects/${this.projectId}/databases/${this.databaseId}/documents/`;
+    const toResourceName = (name) => {
+      if (typeof name !== 'string' || !name.startsWith(urlPrefix)) return name;
+      const relative = name.slice(urlPrefix.length).split('/').map(decodeURIComponent).join('/');
+      return `${resourcePrefix}${relative}`;
+    };
+    const normalized = writes.map((write) => {
+      if (!write || typeof write !== 'object') return write;
+      const out = { ...write };
+      if (out.update && typeof out.update === 'object' && typeof out.update.name === 'string') {
+        out.update = { ...out.update, name: toResourceName(out.update.name) };
+      }
+      if (typeof out.delete === 'string') out.delete = toResourceName(out.delete);
+      return out;
+    });
+    return this.request('POST', `${this.dbBase}/documents:commit`, { writes: normalized });
   }
 
   async commitAll(writes) {
