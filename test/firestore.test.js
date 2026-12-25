@@ -108,7 +108,8 @@ test('Firestore value conversions round-trip', () => {
   for (const value of [null, 'text', true, 7, 2.25, [1, 'x', { y: null }], { a: 1, nested: { b: [true, 'z'] } }]) {
     assert.deepEqual(fromFirestoreValue(toFirestoreValue(value)), value);
   }
-  assert.equal(fromFirestoreValue({ timestampValue: iso }), iso);
+  assert.deepEqual(fromFirestoreValue({ timestampValue: iso }), new Date(iso));
+  assert.deepEqual(toFirestoreValue(fromFirestoreValue({ timestampValue: iso })), { timestampValue: iso });
   assert.equal(fromFirestoreValue({ referenceValue: 'ref' }), 'ref');
   assert.equal(fromFirestoreValue({ bytesValue: 'YmFzZTY0' }), 'YmFzZTY0');
   assert.deepEqual(fromFirestoreValue({ geoPointValue: { latitude: 1, longitude: 2 } }), { latitude: 1, longitude: 2 });

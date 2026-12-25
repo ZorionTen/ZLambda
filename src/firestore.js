@@ -109,7 +109,10 @@ export function fromFirestoreValue(value) {
   if ('integerValue' in value) return Number(value.integerValue);
   if ('doubleValue' in value) return Number(value.doubleValue);
   if ('booleanValue' in value) return Boolean(value.booleanValue);
-  if ('timestampValue' in value) return value.timestampValue;
+  if ('timestampValue' in value) {
+    const date = new Date(value.timestampValue);
+    return Number.isNaN(date.getTime()) ? value.timestampValue : date;
+  }
   if ('arrayValue' in value) {
     const values = Array.isArray(value.arrayValue?.values) ? value.arrayValue.values : [];
     return values.map((v) => fromFirestoreValue(v));

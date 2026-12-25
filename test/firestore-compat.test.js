@@ -75,11 +75,21 @@ test('FirestoreCompat patch, masks, preconditions, delete, list and runQuery', a
   const created = await compat.patchDocument({
     collection: 'clients',
     docId: 'c1',
-    body: { fields: { name: WIRE.string('Alice'), n: WIRE.int(1) } },
+    body: {
+      fields: {
+        name: WIRE.string('Alice'),
+        n: WIRE.int(1),
+        last_seen: WIRE.ts('2026-01-02T03:04:05.000Z'),
+      },
+    },
     prefix: PREFIX,
   });
   assert.equal(created.name, `${PREFIX}/clients/c1`);
-  assert.deepEqual(created.fields, { name: WIRE.string('Alice'), n: WIRE.int(1) });
+  assert.deepEqual(created.fields, {
+    name: WIRE.string('Alice'),
+    n: WIRE.int(1),
+    last_seen: WIRE.ts('2026-01-02T03:04:05.000Z'),
+  });
   assert.equal(typeof created.updateTime, 'string');
   const got = await compat.getDocument({ collection: 'clients', docId: 'c1', prefix: PREFIX });
   assert.deepEqual(got, created);
@@ -115,7 +125,11 @@ test('FirestoreCompat patch, masks, preconditions, delete, list and runQuery', a
     exists: true,
     prefix: PREFIX,
   });
-  assert.deepEqual(masked.fields, { name: WIRE.string('Alice'), n: WIRE.int(2) });
+  assert.deepEqual(masked.fields, {
+    name: WIRE.string('Alice'),
+    n: WIRE.int(2),
+    last_seen: WIRE.ts('2026-01-02T03:04:05.000Z'),
+  });
   const maskDelete = await compat.patchDocument({
     collection: 'clients',
     docId: 'c1',
@@ -123,7 +137,10 @@ test('FirestoreCompat patch, masks, preconditions, delete, list and runQuery', a
     updateMask: ['n', 'name'],
     prefix: PREFIX,
   });
-  assert.deepEqual(maskDelete.fields, { n: WIRE.int(3) });
+  assert.deepEqual(maskDelete.fields, {
+    n: WIRE.int(3),
+    last_seen: WIRE.ts('2026-01-02T03:04:05.000Z'),
+  });
 
   // No updateMask replaces all fields.
   const replaced = await compat.patchDocument({
