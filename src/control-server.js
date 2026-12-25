@@ -6,6 +6,10 @@ import { isPlainObject, normalizeRouteParam } from './validate.js';
 import { OAuthService, OAuthError } from './oauth.js';
 import { McpHandler } from './mcp.js';
 import { createAuthService } from './auth.js';
+import { DatabaseManager } from './database-manager.js';
+import { FirestoreHttpError, createFirestoreClient } from './firestore.js';
+import { DbTelemetry } from './db-telemetry.js';
+import { FirestoreCompat, FirestoreCompatError } from './firestore-compat.js';
 
 const CSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
@@ -15,6 +19,7 @@ const LIMIT_DCR = 16 * 1024;
 const LIMIT_TOKEN = 16 * 1024;
 const LIMIT_AUTHORIZE = 32 * 1024;
 const LIMIT_MCP = 256 * 1024;
+const LIMIT_DB = 512 * 1024;
 
 const STATIC_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -166,12 +171,46 @@ function clientIp(req) {
   return req.socket?.remoteAddress || 'unknown';
 }
 
-export function createControlServer({ config, manager, auth, oauth, mcp, logger = console } = {}) {
+export function createControlServer({
+  config,
+  manager,
+  auth,
+  oauth,
+  mcp,
+  databases,
+  firestore = null,
+  firestoreCompat = null,
+  telemetry = null,
+  logger = console,
+} = {}) {
   if (!config) throw new Error('createControlServer requires config');
   if (!manager) throw new Error('createControlServer requires manager');
   const authService = auth || createAuthService(config, { logger });
   const oauthService = oauth || new OAuthService({ config, logger });
   const mcpHandler = mcp || new McpHandler({ manager, logger });
+  const telemetryService = databases?.telemetry || telemetry || new DbTelemetry({
+    ttlMs: config.dbCacheTtlMs,
+    maxEntries: config.dbCacheMaxEntries,
+  });
+  const databasesService = databases || new DatabaseManager({
+    config,
+    firestore: createFirestoreClient(config, {
+      logger,
+      onRequest: (event) => telemetryService.recordFirestore(event.kind),
+    }),
+    logger,
+    telemetry: telemetryService,
+  });
+  let firestoreCompatService = firestoreCompat;
+  if (!firestoreCompatService) {
+    const firestoreClient = firestore
+      || databasesService.firestore
+      || createFirestoreClient(config, {
+        logger,
+        onRequest: (event) => telemetryService.recordFirestore(event.kind),
+      });
+    firestoreCompatService = new FirestoreCompat({ firestore: firestoreClient, logger });
+  }
   const log = (msg) => (logger.log || logger.info)?.call(logger, msg);
   const logError = (msg) => (logger.error || logger.log)?.call(logger, msg);
   const resourceMetadataUrl = `${config.publicUrl}/.well-known/oauth-protected-resource`;
@@ -379,7 +418,10 @@ export function createControlServer({ config, manager, auth, oauth, mcp, logger 
     }
     if (pathname === '/_admin/metrics') {
       if (method !== 'GET') return sendMethodNotAllowed(res, 'GET');
-      return sendJson(res, 200, manager.getMetrics());
+      return sendJson(res, 200, {
+        ...manager.getMetrics(),
+        database: databasesService.getTelemetry(),
+      });
     }
     if (pathname === '/_admin/deploy') {
       if (method !== 'POST') return sendMethodNotAllowed(res, 'POST');
@@ -407,8 +449,438 @@ export function createControlServer({ config, manager, auth, oauth, mcp, logger 
       const result = await manager.remove(normalized);
       return sendJson(res, 200, result);
     }
+    if (pathname === '/_admin/databases') {
+      if (method === 'GET') {
+        const result = await databasesService.listDatabases();
+        return sendJson(res, 200, result);
+      }
+      if (method === 'POST') {
+        const text = await readBody(req, LIMIT_ADMIN_DEPLOY);
+        let body;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return sendJson(res, 400, { error: 'invalid_json' });
+        }
+        const result = await databasesService.createDatabase(body);
+        return sendJson(res, 201, result);
+      }
+      return sendMethodNotAllowed(res, 'GET, POST');
+    }
+    if (pathname.startsWith('/_admin/databases/')) {
+      const rest = pathname.slice('/_admin/databases/'.length);
+      if (rest.endsWith('/rotate-key')) {
+        if (method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+        const rawSlug = rest.slice(0, -'/rotate-key'.length);
+        let slug;
+        try {
+          slug = decodeURIComponent(rawSlug);
+        } catch {
+          throw new HttpError(400, 'Invalid database slug encoding', 'validation_error');
+        }
+        if (!slug || slug.includes('/')) throw new HttpError(400, 'Invalid database slug', 'validation_error');
+        const result = await databasesService.rotateApiKey(slug);
+        return sendJson(res, 200, result);
+      }
+      if (method !== 'DELETE') return sendMethodNotAllowed(res, 'DELETE');
+      let slug;
+      try {
+        slug = decodeURIComponent(rest);
+      } catch {
+        throw new HttpError(400, 'Invalid database slug encoding', 'validation_error');
+      }
+      if (!slug || slug.includes('/')) throw new HttpError(400, 'Invalid database slug', 'validation_error');
+      const result = await databasesService.deleteDatabase(slug);
+      return sendJson(res, 200, result);
+    }
 
     return sendJson(res, 404, { error: 'not_found' });
+  }
+
+  /* ---------------- database provider API (/db/v1) ---------------- */
+
+  async function readJsonBody(req, limit) {
+    const text = await readBody(req, limit);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new HttpError(400, 'invalid_json', 'invalid_json');
+    }
+  }
+
+  function dbApiKey(req) {
+    const headerKey = req.headers['x-api-key'];
+    if (typeof headerKey === 'string' && headerKey.trim() !== '') return headerKey.trim();
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string') {
+      const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(authHeader.trim());
+      if (match) return match[1];
+    }
+    return '';
+  }
+
+  function dbOperationLabel(method, rest, segments, options = {}) {
+    if (options.isInfo) return method === 'GET' ? 'health' : 'other';
+    if (!Array.isArray(segments)) return 'other';
+    if (segments.length === 1 && segments[0] === 'tables') {
+      if (method === 'GET') return 'tables.list';
+      if (method === 'POST') return 'tables.create';
+      return 'other';
+    }
+    if (segments.length === 2 && segments[0] === 'tables' && method === 'DELETE') return 'tables.drop';
+    if (segments[0] === 'tables' && segments[2] === 'rows') {
+      if (segments.length === 3) {
+        if (method === 'GET') return 'rows.list';
+        if (method === 'POST') return 'rows.insert';
+        if (method === 'PATCH') return 'rows.updateWhere';
+        if (method === 'DELETE') return 'rows.deleteWhere';
+        return 'other';
+      }
+      if (segments.length === 4 && segments[3] === 'query' && method === 'POST') return 'rows.query';
+      if (segments.length === 4) {
+        if (method === 'GET') return 'rows.get';
+        if (method === 'PATCH') return 'rows.update';
+        if (method === 'DELETE') return 'rows.delete';
+        return 'other';
+      }
+    }
+    return 'other';
+  }
+
+  async function handleDbApi(req, res, url, method, pathname) {
+    if (method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'WWW-Authenticate');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-API-Key');
+      res.setHeader('Access-Control-Max-Age', '600');
+      return sendEmpty(res, 204);
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'WWW-Authenticate');
+    const started = performance.now();
+    let op = 'other';
+    let recorded = false;
+    const telemetry = databasesService.telemetry;
+    const record = (ok) => {
+      if (recorded) return;
+      recorded = true;
+      telemetry?.recordRequest?.(op, performance.now() - started, ok);
+    };
+    const setOp = (label) => {
+      op = label;
+    };
+    try {
+      const status = await handleDbApiRequest(req, res, url, method, pathname, setOp);
+      record(status >= 200 && status < 400);
+      return status;
+    } catch (err) {
+      record(false);
+      throw err;
+    }
+  }
+
+  async function handleDbApiRequest(req, res, url, method, pathname, setOp) {
+    if (pathname !== '/db/v1' && !pathname.startsWith('/db/v1/')) {
+      setOp('other');
+      return sendJson(res, 404, { error: 'not_found' });
+    }
+    let rest = pathname.slice('/db/v1'.length);
+    if (rest.startsWith('/')) rest = rest.slice(1);
+    if (rest.endsWith('/')) rest = rest.slice(0, -1);
+    if (rest === '') {
+      setOp(dbOperationLabel(method, rest, [], { isInfo: true }));
+      if (method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+      return sendJson(res, 200, {
+        ok: true,
+        service: 'zlambda-db',
+        version: 1,
+        endpoints: [
+          'GET /db/v1/tables',
+          'POST /db/v1/tables',
+          'DELETE /db/v1/tables/:table',
+          'GET /db/v1/tables/:table/rows',
+          'POST /db/v1/tables/:table/rows',
+          'POST /db/v1/tables/:table/rows/query',
+          'GET /db/v1/tables/:table/rows/:id',
+          'PATCH /db/v1/tables/:table/rows/:id',
+          'DELETE /db/v1/tables/:table/rows/:id',
+          'PATCH /db/v1/tables/:table/rows',
+          'DELETE /db/v1/tables/:table/rows',
+        ],
+      });
+    }
+    let segments;
+    try {
+      segments = rest.split('/').map((part) => decodeURIComponent(part));
+    } catch {
+      setOp('other');
+      throw new HttpError(400, 'Invalid path encoding', 'validation_error');
+    }
+    const apiKey = dbApiKey(req);
+    let authInfo = null;
+    if (apiKey) authInfo = await databasesService.authenticateApiKey(apiKey);
+    if (!authInfo) {
+      setOp('auth');
+      return sendJson(res, 401, { error: 'unauthorized' }, { headers: { 'WWW-Authenticate': 'Bearer' } });
+    }
+    const { slug } = authInfo;
+    setOp(dbOperationLabel(method, rest, segments));
+
+    if (segments.length === 1 && segments[0] === 'tables') {
+      if (method === 'GET') {
+        return sendJson(res, 200, await databasesService.listTables(slug));
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req, LIMIT_DB);
+        const result = await databasesService.createTable(slug, body);
+        return sendJson(res, 201, result);
+      }
+      return sendMethodNotAllowed(res, 'GET, POST');
+    }
+    if (segments.length === 2 && segments[0] === 'tables') {
+      const table = segments[1];
+      if (method === 'DELETE') {
+        const ifExists = url.searchParams.get('ifExists') === 'true';
+        return sendJson(res, 200, await databasesService.dropTable(slug, table, { ifExists }));
+      }
+      return sendMethodNotAllowed(res, 'DELETE');
+    }
+    if (segments[0] === 'tables' && segments[2] === 'rows') {
+      const table = segments[1];
+      if (segments.length === 3) {
+        if (method === 'GET') {
+          const params = url.searchParams;
+          const opts = {};
+          if (params.has('limit')) {
+            const raw = params.get('limit');
+            if (!/^\d+$/.test(raw || '')) throw new HttpError(400, 'limit must be a non-negative integer', 'validation_error');
+            opts.limit = Number(raw);
+          }
+          if (params.has('offset')) {
+            const raw = params.get('offset');
+            if (!/^\d+$/.test(raw || '')) throw new HttpError(400, 'offset must be a non-negative integer', 'validation_error');
+            opts.offset = Number(raw);
+          }
+          if (params.has('orderBy')) opts.orderBy = params.get('orderBy');
+          if (params.has('order')) opts.order = params.get('order');
+          if (params.has('where')) {
+            try {
+              opts.where = JSON.parse(params.get('where'));
+            } catch {
+              throw new HttpError(400, 'where must be valid JSON', 'validation_error');
+            }
+          }
+          return sendJson(res, 200, await databasesService.listRows(slug, table, opts));
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req, LIMIT_DB);
+          return sendJson(res, 201, await databasesService.insertRows(slug, table, body));
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req, LIMIT_DB);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new HttpError(400, 'body must be an object with where and set', 'validation_error');
+          }
+          return sendJson(res, 200, await databasesService.updateRows(slug, table, body));
+        }
+        if (method === 'DELETE') {
+          const body = await readJsonBody(req, LIMIT_DB);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new HttpError(400, 'body must be an object with where', 'validation_error');
+          }
+          return sendJson(res, 200, await databasesService.deleteRows(slug, table, body));
+        }
+        return sendMethodNotAllowed(res, 'GET, POST, PATCH, DELETE');
+      }
+      if (segments.length === 4 && segments[3] === 'query') {
+        if (method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+        const body = await readJsonBody(req, LIMIT_DB);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new HttpError(400, 'body must be a JSON object', 'validation_error');
+        }
+        const { where, orderBy, order, limit, offset } = body;
+        const opts = {};
+        if (where !== undefined) opts.where = where;
+        if (orderBy !== undefined) opts.orderBy = orderBy;
+        if (order !== undefined) opts.order = order;
+        if (limit !== undefined) opts.limit = limit;
+        if (offset !== undefined) opts.offset = offset;
+        return sendJson(res, 200, await databasesService.listRows(slug, table, opts));
+      }
+      if (segments.length === 4) {
+        const id = segments[3];
+        if (method === 'GET') {
+          return sendJson(res, 200, await databasesService.getRow(slug, table, id));
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req, LIMIT_DB);
+          return sendJson(res, 200, await databasesService.updateRow(slug, table, id, body));
+        }
+        if (method === 'DELETE') {
+          return sendJson(res, 200, await databasesService.deleteRow(slug, table, id));
+        }
+        return sendMethodNotAllowed(res, 'GET, PATCH, DELETE');
+      }
+    }
+    return sendJson(res, 404, { error: 'not_found' });
+  }
+
+  /* ---------------- loopback Firestore-emulator facade (/v1) ---------------- */
+
+  function sendFirestoreError(res, statusCode, firestoreStatus, message) {
+    return sendJson(res, statusCode, {
+      error: {
+        code: statusCode,
+        message: message || firestoreStatus || 'Firestore error',
+        status: firestoreStatus || 'INTERNAL',
+      },
+    });
+  }
+
+  function decodeCompatSegment(segment, label) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', `Invalid ${label} encoding`);
+    }
+    if (decoded === '' || decoded.includes('/')) {
+      throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', `Invalid ${label}`);
+    }
+    return decoded;
+  }
+
+  function parseCompatPath(pathname) {
+    const parts = pathname.split('/');
+    if (parts[1] !== 'v1' || parts[2] !== 'projects' || parts[4] !== 'databases' || parts.length < 7) {
+      return null;
+    }
+    const project = decodeCompatSegment(parts[3], 'project');
+    const database = decodeCompatSegment(parts[5], 'database');
+    const prefix = `projects/${project}/databases/${database}/documents`;
+    const kindSegment = decodeCompatSegment(parts[6], 'document endpoint');
+    if (kindSegment === 'documents:runQuery') {
+      if (parts.length === 7) return { kind: 'runQuery', prefix };
+      throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', 'Invalid documents:runQuery path');
+    }
+    if (kindSegment !== 'documents') return null;
+    if (parts.length < 8) {
+      throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', 'Invalid document path');
+    }
+    if (parts.length > 9) {
+      throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', 'Nested collection paths are not supported');
+    }
+    if (parts.length === 8) {
+      return { kind: 'collection', prefix, collection: decodeCompatSegment(parts[7], 'collection') };
+    }
+    return {
+      kind: 'document',
+      prefix,
+      collection: decodeCompatSegment(parts[7], 'collection'),
+      docId: decodeCompatSegment(parts[8], 'document id'),
+    };
+  }
+
+  async function handleFirestoreCompat(req, res, method, pathname) {
+    try {
+      const parsed = parseCompatPath(pathname);
+      if (!parsed) {
+        throw new FirestoreCompatError(404, 'NOT_FOUND', 'Firestore endpoint not found');
+      }
+      if (parsed.kind === 'runQuery') {
+        if (method !== 'POST') throw new FirestoreCompatError(404, 'NOT_FOUND', 'Firestore endpoint not found');
+        const text = await readBody(req, LIMIT_MCP);
+        let body;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', 'Invalid JSON body');
+        }
+        if (!isPlainObject(body)) throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', 'Request body must be a JSON object');
+        const rows = await firestoreCompatService.runQuery({
+          structuredQuery: body.structuredQuery,
+          prefix: parsed.prefix,
+        });
+        return sendJson(res, 200, rows);
+      }
+      if (parsed.kind === 'collection') {
+        if (method !== 'GET') throw new FirestoreCompatError(404, 'NOT_FOUND', 'Firestore endpoint not found');
+        const url = new URL(req.url, 'http://127.0.0.1');
+        let pageSize = 300;
+        if (url.searchParams.has('pageSize')) {
+          const raw = url.searchParams.get('pageSize');
+          if (!/^\d+$/.test(raw || '')) throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', 'Invalid pageSize');
+          pageSize = Number(raw);
+        }
+        const pageToken = url.searchParams.get('pageToken') || '';
+        const result = await firestoreCompatService.listDocuments({
+          collection: parsed.collection,
+          pageSize,
+          pageToken,
+          prefix: parsed.prefix,
+        });
+        return sendJson(res, 200, result);
+      }
+      if (parsed.kind === 'document') {
+        if (method === 'GET') {
+          const doc = await firestoreCompatService.getDocument({
+            collection: parsed.collection,
+            docId: parsed.docId,
+            prefix: parsed.prefix,
+          });
+          return sendJson(res, 200, doc);
+        }
+        if (method === 'DELETE') {
+          const result = await firestoreCompatService.deleteDocument({
+            collection: parsed.collection,
+            docId: parsed.docId,
+          });
+          return sendJson(res, 200, result);
+        }
+        if (method === 'PATCH') {
+          const url = new URL(req.url, 'http://127.0.0.1');
+          const text = await readBody(req, LIMIT_MCP);
+          let body;
+          try {
+            body = JSON.parse(text);
+          } catch {
+            throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', 'Invalid JSON body');
+          }
+          const updateMask = url.searchParams.getAll('updateMask.fieldPaths');
+          let exists;
+          if (url.searchParams.has('currentDocument.exists')) {
+            const rawExists = url.searchParams.get('currentDocument.exists');
+            if (rawExists === 'true') exists = true;
+            else if (rawExists === 'false') exists = false;
+            else throw new FirestoreCompatError(400, 'INVALID_ARGUMENT', 'Invalid currentDocument.exists');
+          }
+          const updateTime = url.searchParams.get('currentDocument.updateTime') || undefined;
+          const doc = await firestoreCompatService.patchDocument({
+            collection: parsed.collection,
+            docId: parsed.docId,
+            body,
+            updateMask,
+            exists,
+            updateTime,
+            prefix: parsed.prefix,
+          });
+          return sendJson(res, 200, doc);
+        }
+        throw new FirestoreCompatError(404, 'NOT_FOUND', 'Firestore endpoint not found');
+      }
+      throw new FirestoreCompatError(404, 'NOT_FOUND', 'Firestore endpoint not found');
+    } catch (err) {
+      if (err instanceof FirestoreCompatError) {
+        return sendFirestoreError(res, err.statusCode, err.firestoreStatus, err.firestoreMessage);
+      }
+      if (err instanceof HttpError) {
+        if (err.statusCode === 413) return sendFirestoreError(res, 413, 'RESOURCE_EXHAUSTED', 'Request body too large');
+        return sendFirestoreError(res, err.statusCode === 400 ? 400 : 500, err.statusCode === 400 ? 'INVALID_ARGUMENT' : 'INTERNAL', err.message);
+      }
+      logError(`[control] Firestore compat error on ${req.method} ${pathname}: ${err?.stack || err}`);
+      return sendFirestoreError(res, 500, 'INTERNAL', 'Internal server error');
+    }
   }
 
   /* ---------------- public OAuth + MCP ---------------- */
@@ -694,6 +1166,12 @@ export function createControlServer({ config, manager, auth, oauth, mcp, logger 
     if (pathname === '/auth' || pathname.startsWith('/auth/')) {
       return handleAuth(req, res, method, pathname);
     }
+    if (pathname === '/db' || pathname.startsWith('/db/')) {
+      return handleDbApi(req, res, url, method, pathname);
+    }
+    if (pathname === '/v1' || pathname.startsWith('/v1/')) {
+      return handleFirestoreCompat(req, res, method, pathname);
+    }
     if (pathname === '/_admin' || pathname.startsWith('/_admin/')) {
       return handleAdmin(req, res, method, pathname);
     }
@@ -712,7 +1190,16 @@ export function createControlServer({ config, manager, auth, oauth, mcp, logger 
     let status = 500;
     let message = 'Internal server error';
     const headers = {};
-    if (err instanceof AppError || err instanceof HttpError) {
+    if (err instanceof FirestoreHttpError) {
+      if (err.statusCode === 404 || err.statusCode === 409 || err.statusCode === 400) {
+        status = err.statusCode;
+        message = err.message || 'Firestore request failed';
+      } else {
+        status = 502;
+        message = 'Database backend error';
+        logError(`[control] Firestore error on ${req.method} ${req.url?.split('?')[0] || ''}: ${err.message}`);
+      }
+    } else if (err instanceof AppError || err instanceof HttpError) {
       status = Number.isInteger(err.statusCode) ? err.statusCode : 500;
       if (status < 400 || status > 599) status = 500;
       if (err.expose !== false) message = err.message || message;
@@ -766,16 +1253,52 @@ export function createControlServer({ config, manager, auth, oauth, mcp, logger 
   server.auth = authService;
   server.oauth = oauthService;
   server.mcp = mcpHandler;
+  server.databases = databasesService;
+  server.firestoreCompat = firestoreCompatService;
   return server;
 }
 
-export async function startControlServer({ config, manager, auth, oauth, mcp, logger = console } = {}) {
+export async function startControlServer({
+  config,
+  manager,
+  auth,
+  oauth,
+  mcp,
+  databases,
+  firestore = null,
+  firestoreCompat = null,
+  telemetry = null,
+  logger = console,
+} = {}) {
   let authService = auth;
   let ownsAuth = false;
   if (!authService) {
     authService = createAuthService(config, { logger });
     await authService.init();
     ownsAuth = true;
+  }
+  let databasesService = databases;
+  let ownsDatabases = false;
+  let firestoreService = firestore;
+  if (!databasesService) {
+    const telemetryService = telemetry || new DbTelemetry({
+      ttlMs: config.dbCacheTtlMs,
+      maxEntries: config.dbCacheMaxEntries,
+    });
+    if (!firestoreService) {
+      firestoreService = createFirestoreClient(config, {
+        logger,
+        onRequest: (event) => telemetryService.recordFirestore(event.kind),
+      });
+    }
+    databasesService = new DatabaseManager({
+      config,
+      firestore: firestoreService,
+      logger,
+      telemetry: telemetryService,
+    });
+    await databasesService.init();
+    ownsDatabases = true;
   }
   const oauthService = oauth || new OAuthService({ config, logger });
   const mcpHandler = mcp || new McpHandler({ manager, logger });
@@ -785,6 +1308,10 @@ export async function startControlServer({ config, manager, auth, oauth, mcp, lo
     auth: authService,
     oauth: oauthService,
     mcp: mcpHandler,
+    databases: databasesService,
+    firestore: firestoreService,
+    firestoreCompat,
+    telemetry: telemetry || databasesService.telemetry,
     logger,
   });
 
@@ -806,6 +1333,13 @@ export async function startControlServer({ config, manager, auth, oauth, mcp, lo
     if (ownsAuth) {
       try {
         await authService.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (ownsDatabases) {
+      try {
+        await databasesService.close();
       } catch {
         // ignore
       }
@@ -846,6 +1380,16 @@ export async function startControlServer({ config, manager, auth, oauth, mcp, lo
           // ignore
         }
       });
+      if (ownsDatabases) {
+        try {
+          await databasesService.close();
+        } catch (err) {
+          (logger.warn || logger.error || logger.log)?.call(
+            logger,
+            `[control] databases close error: ${err?.message || err}`,
+          );
+        }
+      }
       if (ownsAuth) {
         try {
           await authService.close();
@@ -860,5 +1404,12 @@ export async function startControlServer({ config, manager, auth, oauth, mcp, lo
     return closePromise;
   };
 
-  return { server, auth: authService, oauth: oauthService, mcp: mcpHandler, close };
+  return {
+    server,
+    auth: authService,
+    oauth: oauthService,
+    mcp: mcpHandler,
+    databases: databasesService,
+    close,
+  };
 }

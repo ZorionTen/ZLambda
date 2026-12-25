@@ -14,6 +14,9 @@ import { createStateStore } from '../src/state/index.js';
 import { ServiceManager } from '../src/service-manager.js';
 import { startControlServer } from '../src/control-server.js';
 import { AuthService, MemoryUserStore } from '../src/auth.js';
+import { DatabaseManager } from '../src/database-manager.js';
+import { DbTelemetry } from '../src/db-telemetry.js';
+import { createFakeFirestore } from '../test-helpers/fake-firestore.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CADDY_BIN = path.join(ROOT_DIR, 'bin', 'caddy');
@@ -21,6 +24,12 @@ const EGET_BIN = path.join(ROOT_DIR, 'bin', 'eget');
 const HAS_BINARIES = existsSync(CADDY_BIN) && existsSync(EGET_BIN);
 
 const OAUTH_SECRET = 'e2e-oauth-secret-0123456789';
+const FIREBASE_PROJECT_ID = 'zlambda-e2e';
+const FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+  project_id: FIREBASE_PROJECT_ID,
+  client_email: 'zlambda-firestore@zlambda-e2e.iam.gserviceaccount.com',
+  private_key: 'test-placeholder-private-key',
+});
 const E2E_USER_EMAIL = 'admin@example.com';
 const E2E_USER_PASSWORD = 'test-password-123';
 
@@ -35,7 +44,7 @@ const server = http.createServer((req, res) => {
     version: process.env.APP_VERSION || null,
     prefix: req.headers['x-forwarded-prefix'] || null,
     leakedOauth: process.env.OAUTH_SECRET ?? null,
-    leakedGoogle: process.env.GOOGLE_SERVICE_ACCOUNT_JSON ?? null,
+    leakedFirebase: process.env.FIREBASE_SERVICE_ACCOUNT_JSON ?? null,
     leakedBootstrap: process.env.BOOTSTRAP_PASSWORD ?? null,
     leakedGithub: process.env.GITHUB_TOKEN ?? null,
   });
@@ -176,6 +185,8 @@ test(
 
     const config = loadConfig({
       OAUTH_SECRET,
+      FIREBASE_PROJECT_ID,
+      FIREBASE_SERVICE_ACCOUNT_JSON,
       PORT: String(publicPort),
       CONTROL_PORT: String(controlPort),
       CADDY_ADMIN_PORT: String(caddyAdminPort),
@@ -219,8 +230,8 @@ test(
       PATH: process.env.PATH,
       HOME: process.env.HOME || '/tmp',
       OAUTH_SECRET: 'decoy-oauth-secret',
-      GOOGLE_SERVICE_ACCOUNT_JSON: '{"client_email":"decoy@example.com","private_key":"decoy"}',
-      GOOGLE_SHEET_ID: 'decoy-sheet-id',
+      FIREBASE_SERVICE_ACCOUNT_JSON: '{"project_id":"decoy","client_email":"decoy@example.com","private_key":"decoy"}',
+      FIREBASE_PROJECT_ID: 'decoy-project',
       BOOTSTRAP_PASSWORD: 'decoy-bootstrap-password',
       GITHUB_TOKEN: 'ghp_decoy_token',
     };
@@ -236,6 +247,14 @@ test(
     let control = null;
     let store = null;
     let auth = null;
+    let databases = null;
+    const dbTelemetry = new DbTelemetry({
+      ttlMs: config.dbCacheTtlMs,
+      maxEntries: config.dbCacheMaxEntries,
+    });
+    const fakeFirestore = createFakeFirestore({
+      onRequest: (event) => dbTelemetry.recordFirestore(event.kind),
+    });
 
     t.after(async () => {
       try {
@@ -245,6 +264,11 @@ test(
       }
       try {
         if (control) await control.close();
+      } catch {
+        // ignore
+      }
+      try {
+        if (databases) await databases.close();
       } catch {
         // ignore
       }
@@ -327,8 +351,10 @@ test(
     auth = new AuthService({ store: new MemoryUserStore(), logger });
     await auth.init();
     await auth.seedUser({ email: E2E_USER_EMAIL, password: E2E_USER_PASSWORD });
+    databases = new DatabaseManager({ config, firestore: fakeFirestore, logger, telemetry: dbTelemetry });
+    await databases.init();
     manager = makeManager();
-    control = await startControlServer({ config, manager, auth, logger });
+    control = await startControlServer({ config, manager, auth, databases, logger });
     await caddy.ensureControlRoutes();
     const initialSummary = await manager.rehydrate();
     assert.deepEqual(initialSummary, { total: 0, restored: 0, failed: 0 });
@@ -564,7 +590,7 @@ test(
         version: 'v1',
         prefix: '/app1',
         leakedOauth: null,
-        leakedGoogle: null,
+        leakedFirebase: null,
         leakedBootstrap: null,
         leakedGithub: null,
       });
@@ -1053,7 +1079,7 @@ test(
       await manager.shutdown();
       await control.close();
       manager = makeManager();
-      control = await startControlServer({ config, manager, auth, logger });
+      control = await startControlServer({ config, manager, auth, databases, logger });
       const summary = await manager.rehydrate();
       assert.equal(summary.total, 1);
       assert.equal(summary.restored, 1);
@@ -1122,6 +1148,390 @@ test(
       assert.equal(metrics.status, 200);
       assert.equal(metrics.json.totals.services, 2);
       assert.equal(metrics.json.totals.running, 2);
+    }
+
+    // ---------------- 8. database provider API through Caddy ----------------
+    {
+      const unauth = await publicJson('/db/v1/tables');
+      assert.equal(unauth.status, 401);
+      assert.equal(unauth.json.error, 'unauthorized');
+      assert.equal(unauth.headers.get('www-authenticate'), 'Bearer');
+      assert.equal(unauth.headers.get('access-control-allow-origin'), '*');
+
+      const info = await publicJson('/db/v1');
+      assert.equal(info.status, 200);
+      assert.equal(info.json.ok, true);
+      assert.equal(info.json.service, 'zlambda-db');
+
+      const preflight = await fetch(`${publicBase}/db/v1/tables`, { method: 'OPTIONS' });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+      assert.ok(preflight.headers.get('access-control-allow-methods').includes('PATCH'));
+      assert.ok(preflight.headers.get('access-control-allow-headers').includes('X-API-Key'));
+
+      const crossOriginDb = await adminJson('/_admin/databases', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' },
+        body: { name: 'Evil', slug: 'evil' },
+      });
+      assert.equal(crossOriginDb.status, 403);
+
+      const created = await adminJson('/_admin/databases', {
+        method: 'POST',
+        body: { name: 'E2E DB', slug: 'e2e' },
+      });
+      assert.equal(created.status, 201, created.text);
+      assert.equal(created.json.database.slug, 'e2e');
+      assert.match(created.json.database.apiKey, /^zdb_e2e\.[A-Za-z0-9_-]{16,128}$/);
+      let apiKey = created.json.database.apiKey;
+
+      const listedDbs = await adminJson('/_admin/databases');
+      assert.equal(listedDbs.status, 200);
+      assert.deepEqual(listedDbs.json.databases.map((d) => d.slug), ['e2e']);
+      assert.equal(listedDbs.text.includes(apiKey), false);
+
+      const dbFetch = async (pathname, { method = 'GET', key = apiKey, headers = {}, body, bearer = false } = {}) => {
+        const reqHeaders = { ...headers };
+        if (key && bearer) reqHeaders.Authorization = `Bearer ${key}`;
+        else if (key) reqHeaders['X-API-Key'] = key;
+        const init = { method, headers: reqHeaders };
+        if (body !== undefined) {
+          init.body = JSON.stringify(body);
+          init.headers['Content-Type'] = 'application/json';
+        }
+        return publicJson(pathname, init);
+      };
+
+      const createTable = await dbFetch('/db/v1/tables', {
+        method: 'POST',
+        body: { name: 'notes', columns: [{ name: 'title' }, { name: 'done' }] },
+      });
+      assert.equal(createTable.status, 201, createTable.text);
+      assert.equal(createTable.json.table.name, 'notes');
+      const dupTable = await dbFetch('/db/v1/tables', {
+        method: 'POST',
+        body: { name: 'notes', columns: [{ name: 'title' }] },
+      });
+      assert.equal(dupTable.status, 409);
+
+      const tables = await dbFetch('/db/v1/tables', { bearer: true });
+      assert.equal(tables.status, 200);
+      assert.deepEqual(tables.json.tables.map((t) => t.name), ['notes']);
+
+      const inserted = await dbFetch('/db/v1/tables/notes/rows', {
+        method: 'POST',
+        body: [
+          { title: 'A', done: false },
+          { title: 'B', done: false },
+        ],
+      });
+      assert.equal(inserted.status, 201, inserted.text);
+      assert.equal(inserted.json.inserted, 2);
+      assert.equal(inserted.json.ids.length, 2);
+      const single = await dbFetch('/db/v1/tables/notes/rows', {
+        method: 'POST',
+        body: { title: 'C', done: true },
+      });
+      assert.equal(single.status, 201);
+      const rowId = single.json.ids[0];
+
+      const rows = await dbFetch('/db/v1/tables/notes/rows?orderBy=title&order=asc');
+      assert.equal(rows.status, 200);
+      assert.deepEqual(rows.json.rows.map((r) => r.title), ['A', 'B', 'C']);
+      // Second identical read is served from the DB read cache.
+      const rowsCached = await dbFetch('/db/v1/tables/notes/rows?orderBy=title&order=asc');
+      assert.equal(rowsCached.status, 200);
+      assert.deepEqual(rowsCached.json.rows, rows.json.rows);
+
+      const queried = await dbFetch('/db/v1/tables/notes/rows/query', {
+        method: 'POST',
+        body: { where: { done: false }, orderBy: 'title', order: 'desc', limit: 1 },
+      });
+      assert.equal(queried.status, 200);
+      assert.deepEqual(queried.json.rows.map((r) => r.title), ['B']);
+
+      const whereParam = encodeURIComponent(JSON.stringify({ title: 'C' }));
+      const filtered = await dbFetch(`/db/v1/tables/notes/rows?where=${whereParam}`);
+      assert.equal(filtered.status, 200);
+      assert.equal(filtered.json.rows.length, 1);
+      assert.equal(filtered.json.rows[0].done, true);
+
+      const gotRow = await dbFetch(`/db/v1/tables/notes/rows/${rowId}`);
+      assert.equal(gotRow.status, 200);
+      assert.equal(gotRow.json.row.title, 'C');
+      const patchedRow = await dbFetch(`/db/v1/tables/notes/rows/${rowId}`, {
+        method: 'PATCH',
+        body: { done: false },
+      });
+      assert.equal(patchedRow.status, 200);
+      assert.equal(patchedRow.json.row.done, false);
+      const missingRow = await dbFetch('/db/v1/tables/notes/rows/doesnotexist');
+      assert.equal(missingRow.status, 404);
+
+      const patchedMany = await dbFetch('/db/v1/tables/notes/rows', {
+        method: 'PATCH',
+        body: { where: { title: 'A' }, set: { done: true } },
+      });
+      assert.equal(patchedMany.status, 200);
+      assert.equal(patchedMany.json.updated, 1);
+      const deletedMany = await dbFetch('/db/v1/tables/notes/rows', {
+        method: 'DELETE',
+        body: { where: { done: true } },
+      });
+      assert.equal(deletedMany.status, 200);
+      assert.equal(deletedMany.json.deleted, 1);
+      const deletedRow = await dbFetch(`/db/v1/tables/notes/rows/${rowId}`, { method: 'DELETE' });
+      assert.equal(deletedRow.status, 200);
+      assert.equal(deletedRow.json.deleted, true);
+      const deleteMissing = await dbFetch(`/db/v1/tables/notes/rows/${rowId}`, { method: 'DELETE' });
+      assert.equal(deleteMissing.status, 404);
+
+      const rotated = await adminJson('/_admin/databases/e2e/rotate-key', { method: 'POST' });
+      assert.equal(rotated.status, 200);
+      assert.match(rotated.json.apiKey, /^zdb_e2e\.[A-Za-z0-9_-]{16,128}$/);
+      assert.notEqual(rotated.json.apiKey, apiKey);
+      const oldKey = apiKey;
+      apiKey = rotated.json.apiKey;
+      const rejectedOld = await dbFetch('/db/v1/tables', { key: oldKey });
+      assert.equal(rejectedOld.status, 401);
+      assert.equal((await dbFetch('/db/v1/tables')).status, 200);
+
+      // Repeated rotations: every new key authenticates, every previous key is rejected.
+      for (let i = 0; i < 25; i += 1) {
+        const previousKey = apiKey;
+        const nextRotation = await adminJson('/_admin/databases/e2e/rotate-key', { method: 'POST' });
+        assert.equal(nextRotation.status, 200, nextRotation.text);
+        const nextKey = nextRotation.json.apiKey;
+        assert.match(nextKey, /^zdb_e2e\.[A-Za-z0-9_-]{16,128}$/);
+        assert.notEqual(nextKey, previousKey);
+        assert.equal((await dbFetch('/db/v1/tables', { key: previousKey })).status, 401);
+        assert.equal((await dbFetch('/db/v1/tables', { key: nextKey })).status, 200);
+        apiKey = nextKey;
+      }
+
+      const droppedTable = await dbFetch('/db/v1/tables/notes?ifExists=true', { method: 'DELETE' });
+      assert.equal(droppedTable.status, 200);
+      assert.deepEqual(droppedTable.json, { dropped: true, table: 'notes' });
+      assert.deepEqual((await dbFetch('/db/v1/tables')).json.tables, []);
+
+      const deletedDb = await adminJson('/_admin/databases/e2e', { method: 'DELETE' });
+      assert.equal(deletedDb.status, 200);
+      assert.deepEqual(deletedDb.json, { deleted: true, slug: 'e2e' });
+      assert.equal((await adminJson('/_admin/databases/e2e', { method: 'DELETE' })).status, 404);
+      assert.deepEqual((await adminJson('/_admin/databases')).json.databases, []);
+      assert.equal((await dbFetch('/db/v1/tables')).status, 401);
+
+      // /_admin/metrics merges DB telemetry alongside existing service metrics.
+      const metricsWithDb = await adminJson('/_admin/metrics');
+      assert.equal(metricsWithDb.status, 200);
+      assert.equal(metricsWithDb.json.totals.services, 2);
+      const dbm = metricsWithDb.json.database;
+      assert.ok(dbm && typeof dbm === 'object');
+      assert.ok(dbm.requests > 0);
+      assert.ok(dbm.errors > 0);
+      assert.ok(dbm.cache.hits >= 1, `expected cache hits, got ${JSON.stringify(dbm.cache)}`);
+      assert.ok(dbm.cache.misses >= 1);
+      assert.equal(dbm.cache.ttlMs, config.dbCacheTtlMs);
+      assert.equal(dbm.cache.maxEntries, config.dbCacheMaxEntries);
+      assert.ok(dbm.firestore.reads > 0);
+      assert.ok(dbm.firestore.writes > 0);
+      assert.equal(dbm.firestore.total, dbm.firestore.reads + dbm.firestore.writes);
+      assert.ok(dbm.latency.maxMs >= 0);
+      assert.ok(dbm.latency.avgMs >= 0);
+      assert.ok(dbm.latency.totalMs >= 0);
+      for (const op of ['health', 'auth', 'tables.create', 'tables.list', 'rows.insert', 'rows.list', 'rows.query', 'rows.get', 'rows.update', 'rows.delete', 'rows.updateWhere', 'rows.deleteWhere', 'tables.drop']) {
+        assert.ok(dbm.operations[op] && dbm.operations[op].calls >= 1, `missing operation telemetry: ${op}`);
+        assert.equal(typeof dbm.operations[op].errors, 'number');
+        assert.equal(typeof dbm.operations[op].avgMs, 'number');
+        assert.equal(typeof dbm.operations[op].maxMs, 'number');
+      }
+      assert.ok(!Number.isNaN(Date.parse(dbm.startedAt)));
+      assert.ok(typeof dbm.uptimeSeconds === 'number' && dbm.uptimeSeconds >= 0);
+    }
+
+    // ---------------- 9. loopback Firestore-emulator facade (/v1) ----------------
+    {
+      const loopback = `http://127.0.0.1:${controlPort}`;
+      const docName = 'projects/demo-agentdm/databases/(default)/documents/clients/601236342';
+      const docUrl = `${loopback}/v1/${docName}`;
+
+      const created = await fetch(`${docUrl}?currentDocument.exists=false`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fields: {
+            name: { stringValue: 'AgentDM' },
+            token_hash: { stringValue: 'client-hash' },
+          },
+        }),
+      });
+      assert.equal(created.status, 200, await created.clone().text());
+      const createdDoc = await created.json();
+      assert.equal(createdDoc.name, docName);
+      assert.equal(createdDoc.fields.name.stringValue, 'AgentDM');
+      assert.equal(createdDoc.fields.token_hash.stringValue, 'client-hash');
+      assert.equal(typeof createdDoc.updateTime, 'string');
+
+      const fetched = await fetch(docUrl);
+      assert.equal(fetched.status, 200);
+      const fetchedDoc = await fetched.json();
+      assert.equal(fetchedDoc.name, docName);
+      assert.deepEqual(fetchedDoc.fields, createdDoc.fields);
+
+      const missing = await fetch(`${loopback}/v1/projects/demo-agentdm/databases/(default)/documents/clients/missing`);
+      assert.equal(missing.status, 404);
+      const missingBody = await missing.json();
+      assert.equal(missingBody.error.code, 404);
+      assert.equal(missingBody.error.status, 'NOT_FOUND');
+
+      const listed = await fetch(`${loopback}/v1/projects/demo-agentdm/databases/(default)/documents/clients?pageSize=300`);
+      assert.equal(listed.status, 200);
+      const listedBody = await listed.json();
+      assert.equal(listedBody.documents.length, 1);
+      assert.equal(listedBody.documents[0].name, docName);
+
+      const queried = await fetch(`${loopback}/v1/projects/demo-agentdm/databases/(default)/documents:runQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'clients' }],
+            where: {
+              fieldFilter: { field: { fieldPath: 'name' }, op: 'EQUAL', value: { stringValue: 'AgentDM' } },
+            },
+            limit: 10,
+          },
+        }),
+      });
+      assert.equal(queried.status, 200);
+      const queriedBody = await queried.json();
+      assert.equal(queriedBody.length, 1);
+      assert.equal(queriedBody[0].document.name, docName);
+      assert.equal(queriedBody[0].document.fields.name.stringValue, 'AgentDM');
+
+      // updateMask + updateTime precondition.
+      const updated = await fetch(
+        `${docUrl}?updateMask.fieldPaths=token_hash&currentDocument.updateTime=${encodeURIComponent(createdDoc.updateTime)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fields: { token_hash: { stringValue: 'rotated-hash' } } }),
+        },
+      );
+      assert.equal(updated.status, 200);
+      const updatedDoc = await updated.json();
+      assert.equal(updatedDoc.fields.token_hash.stringValue, 'rotated-hash');
+      assert.equal(updatedDoc.fields.name.stringValue, 'AgentDM');
+      const stale = await fetch(
+        `${docUrl}?updateMask.fieldPaths=token_hash&currentDocument.updateTime=${encodeURIComponent(createdDoc.updateTime)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fields: { token_hash: { stringValue: 'stale' } } }),
+        },
+      );
+      assert.equal(stale.status, 409);
+      const staleBody = await stale.json();
+      assert.equal(staleBody.error.status, 'FAILED_PRECONDITION');
+
+      const badJson = await fetch(`${loopback}/v1/projects/demo-agentdm/databases/(default)/documents:runQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{not-json',
+      });
+      assert.equal(badJson.status, 400);
+      assert.equal((await badJson.json()).error.status, 'INVALID_ARGUMENT');
+
+      const unknown = await fetch(`${loopback}/v1/unknown/endpoint`);
+      assert.equal(unknown.status, 404);
+      assert.equal((await unknown.json()).error.status, 'NOT_FOUND');
+
+      // Loopback-only: Caddy's public listener must not expose /v1.
+      const publicRoutes = await caddy.getRoutes();
+      const publicProxy = publicRoutes.find((r) => r['@id'] === 'zlambda-public');
+      assert.equal(Array.isArray(publicProxy.match[0].path), true);
+      assert.equal(publicProxy.match[0].path.includes('/db/*'), true);
+      assert.equal(publicProxy.match[0].path.includes('/v1/*'), false);
+      const publicAttempt = await rawRequest(publicPort, {
+        path: '/v1/projects/demo-agentdm/databases/(default)/documents/clients/601236342',
+      });
+      assert.equal(publicAttempt.body.includes('AgentDM'), false);
+      assert.equal(publicAttempt.body.includes('"fields"'), false);
+
+      const deletedDoc = await fetch(docUrl, { method: 'DELETE' });
+      assert.equal(deletedDoc.status, 200);
+      assert.equal((await fetch(docUrl)).status, 404);
+
+      // Collection allowlist: only AgentDM root collections are reachable; auth/provider collections are 403.
+      const compatBase = `${loopback}/v1/projects/demo-agentdm/databases/(default)/documents`;
+      for (const deniedPath of [
+        `/${encodeURIComponent('zlambda_auth_users')}/${encodeURIComponent(E2E_USER_EMAIL)}`,
+        '/zlambda_auth_sessions/abc',
+        '/zlambda_databases/app',
+        '/zdb_e2e__notes/abc',
+        '/other/x',
+      ]) {
+        const res = await fetch(`${compatBase}${deniedPath}`);
+        assert.equal(res.status, 403, `expected 403 GET ${deniedPath}`);
+        const body = await res.json();
+        assert.equal(body.error.code, 403);
+        assert.equal(body.error.status, 'PERMISSION_DENIED');
+      }
+      for (const deniedPath of [
+        `/zlambda_auth_users/${encodeURIComponent(E2E_USER_EMAIL)}`,
+        '/zlambda_auth_sessions/abc',
+        '/zlambda_databases/app',
+        '/zdb_e2e__notes/abc',
+      ]) {
+        const patchRes = await fetch(`${compatBase}${deniedPath}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fields: { hacked: { booleanValue: true } } }),
+        });
+        assert.equal(patchRes.status, 403, `expected 403 PATCH ${deniedPath}`);
+        assert.equal((await patchRes.json()).error.status, 'PERMISSION_DENIED');
+        const deleteRes = await fetch(`${compatBase}${deniedPath}`, { method: 'DELETE' });
+        assert.equal(deleteRes.status, 403, `expected 403 DELETE ${deniedPath}`);
+        assert.equal((await deleteRes.json()).error.status, 'PERMISSION_DENIED');
+      }
+      for (const deniedCollection of ['zlambda_auth_users', 'zlambda_auth_sessions', 'zlambda_databases', 'zdb_e2e__notes', 'agents_extra']) {
+        const listRes = await fetch(`${compatBase}/${deniedCollection}`);
+        assert.equal(listRes.status, 403, `expected 403 list ${deniedCollection}`);
+        assert.equal((await listRes.json()).error.status, 'PERMISSION_DENIED');
+        const queryRes = await fetch(`${loopback}/v1/projects/demo-agentdm/databases/(default)/documents:runQuery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ structuredQuery: { from: [{ collectionId: deniedCollection }], limit: 5 } }),
+        });
+        assert.equal(queryRes.status, 403, `expected 403 runQuery ${deniedCollection}`);
+        const queryBody = await queryRes.json();
+        assert.equal(queryBody.error.code, 403);
+        assert.equal(queryBody.error.status, 'PERMISSION_DENIED');
+      }
+      // Querying an allowed followed by a denied collection is rejected too.
+      const mixedQuery = await fetch(`${loopback}/v1/projects/demo-agentdm/databases/(default)/documents:runQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: { from: [{ collectionId: 'clients' }, { collectionId: 'zlambda_auth_users' }] },
+        }),
+      });
+      assert.equal(mixedQuery.status, 403);
+
+      // Nested/extra path segments and encoded slashes are rejected.
+      for (const badPath of [
+        '/clients/601236342/sub/extra',
+        '/clients/a%2Fb',
+        '/clients%2Fsub',
+        '/',
+      ]) {
+        const res = await fetch(`${compatBase}${badPath}`);
+        assert.ok(res.status === 400 || res.status === 403, `expected 4xx for ${badPath}, got ${res.status}`);
+        const body = await res.json();
+        assert.ok(body.error && typeof body.error.status === 'string');
+      }
+      const stillAuthed = await adminJson('/_admin/health');
+      assert.equal(stillAuthed.status, 200);
     }
 
     // Secrets, passwords, session tokens and OAuth tokens must not appear in logs.

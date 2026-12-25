@@ -233,7 +233,7 @@ export class CaddyClient {
   _publicProxyRoute() {
     return {
       '@id': 'zlambda-public',
-      match: [{ path: ['/', '/ui', '/ui/*', '/auth/*', '/mcp', '/oauth/*', '/.well-known/*'] }],
+      match: [{ path: ['/', '/ui', '/ui/*', '/auth/*', '/db/*', '/mcp', '/oauth/*', '/.well-known/*'] }],
       handle: [
         {
           handler: 'reverse_proxy',

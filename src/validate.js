@@ -1,6 +1,6 @@
 import { ValidationError } from './errors.js';
 
-export const RESERVED_ROUTES = new Set(['/_admin', '/ui', '/mcp', '/oauth', '/.well-known']);
+export const RESERVED_ROUTES = new Set(['/_admin', '/ui', '/db', '/v1', '/mcp', '/oauth', '/.well-known']);
 
 const ROUTE_PATTERN = /^\/[a-z0-9][a-z0-9._-]{0,62}$/;
 const REPO_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.-]{1,100}$/;

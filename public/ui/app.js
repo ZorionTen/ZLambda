@@ -99,6 +99,182 @@ function el(tag, attrs = {}, ...children) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Icons (inline SVG, inherited currentColor)                          */
+/* ------------------------------------------------------------------ */
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+const ICON_SHAPES = {
+  dashboard: [
+    ['rect', { x: 3, y: 3, width: 7, height: 7 }],
+    ['rect', { x: 14, y: 3, width: 7, height: 7 }],
+    ['rect', { x: 14, y: 14, width: 7, height: 7 }],
+    ['rect', { x: 3, y: 14, width: 7, height: 7 }],
+  ],
+  database: [
+    ['ellipse', { cx: 12, cy: 5, rx: 8, ry: 3 }],
+    ['path', { d: 'M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5' }],
+    ['path', { d: 'M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6' }],
+  ],
+  refresh: [
+    ['path', { d: 'M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' }],
+    ['path', { d: 'M3 3v5h5' }],
+    ['path', { d: 'M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16' }],
+    ['path', { d: 'M16 16h5v5' }],
+  ],
+  logout: [
+    ['path', { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4' }],
+    ['path', { d: 'M16 17l5-5-5-5' }],
+    ['path', { d: 'M21 12H9' }],
+  ],
+  'sign-in': [
+    ['path', { d: 'M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4' }],
+    ['path', { d: 'M10 17l5-5-5-5' }],
+    ['path', { d: 'M15 12H3' }],
+  ],
+  upload: [
+    ['path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }],
+    ['path', { d: 'M17 8l-5-5-5 5' }],
+    ['path', { d: 'M12 3v12' }],
+  ],
+  edit: [
+    ['path', { d: 'M12 20h9' }],
+    ['path', { d: 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z' }],
+  ],
+  trash: [
+    ['path', { d: 'M3 6h18' }],
+    ['path', { d: 'M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2' }],
+    ['path', { d: 'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6' }],
+    ['path', { d: 'M10 11v6' }],
+    ['path', { d: 'M14 11v6' }],
+  ],
+  'external-link': [
+    ['path', { d: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6' }],
+    ['path', { d: 'M15 3h6v6' }],
+    ['path', { d: 'M10 14L21 3' }],
+  ],
+  server: [
+    ['rect', { x: 2, y: 2, width: 20, height: 8, rx: 2 }],
+    ['rect', { x: 2, y: 14, width: 20, height: 8, rx: 2 }],
+    ['path', { d: 'M6 6h.01' }],
+    ['path', { d: 'M6 18h.01' }],
+  ],
+  activity: [
+    ['path', { d: 'M22 12h-4l-3 9L9 3l-3 9H2' }],
+  ],
+  cpu: [
+    ['rect', { x: 4, y: 4, width: 16, height: 16, rx: 2 }],
+    ['rect', { x: 9, y: 9, width: 6, height: 6 }],
+    ['path', { d: 'M9 1v3' }],
+    ['path', { d: 'M15 1v3' }],
+    ['path', { d: 'M9 20v3' }],
+    ['path', { d: 'M15 20v3' }],
+    ['path', { d: 'M20 9h3' }],
+    ['path', { d: 'M20 15h3' }],
+    ['path', { d: 'M1 9h3' }],
+    ['path', { d: 'M1 15h3' }],
+  ],
+  'hard-drive': [
+    ['path', { d: 'M22 12H2' }],
+    ['path', { d: 'M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z' }],
+    ['path', { d: 'M6 16h.01' }],
+    ['path', { d: 'M10 16h.01' }],
+  ],
+  clock: [
+    ['circle', { cx: 12, cy: 12, r: 10 }],
+    ['path', { d: 'M12 6v6l4 2' }],
+  ],
+  'alert-triangle': [
+    ['path', { d: 'M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z' }],
+    ['path', { d: 'M12 9v4' }],
+    ['path', { d: 'M12 17h.01' }],
+  ],
+  'check-circle': [
+    ['path', { d: 'M22 11.08V12a10 10 0 1 1-5.93-9.14' }],
+    ['path', { d: 'M22 4L12 14.01l-3-3' }],
+  ],
+  'x-circle': [
+    ['circle', { cx: 12, cy: 12, r: 10 }],
+    ['path', { d: 'M15 9l-6 6' }],
+    ['path', { d: 'M9 9l6 6' }],
+  ],
+  key: [
+    ['circle', { cx: 7.5, cy: 15.5, r: 5.5 }],
+    ['path', { d: 'M21 2l-9.6 9.6' }],
+    ['path', { d: 'M15.5 7.5l3 3L22 7l-3-3' }],
+  ],
+  table: [
+    ['rect', { x: 3, y: 3, width: 18, height: 18, rx: 2 }],
+    ['path', { d: 'M3 9h18' }],
+    ['path', { d: 'M3 15h18' }],
+    ['path', { d: 'M12 3v18' }],
+  ],
+  zap: [
+    ['path', { d: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z' }],
+  ],
+  shield: [
+    ['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' }],
+    ['path', { d: 'M9 12l2 2 4-4' }],
+  ],
+  layers: [
+    ['path', { d: 'M12 2L2 7l10 5 10-5-10-5z' }],
+    ['path', { d: 'M2 12l10 5 10-5' }],
+    ['path', { d: 'M2 17l10 5 10-5' }],
+  ],
+  terminal: [
+    ['path', { d: 'M4 17l6-6-6-6' }],
+    ['path', { d: 'M12 19h8' }],
+  ],
+  'chevron-right': [
+    ['path', { d: 'M9 18l6-6-6-6' }],
+  ],
+  unknown: [
+    ['circle', { cx: 12, cy: 12, r: 10 }],
+    ['path', { d: 'M12 8v4' }],
+    ['path', { d: 'M12 16h.01' }],
+  ],
+};
+
+function icon(name, className = '') {
+  const shapes = ICON_SHAPES[name] || ICON_SHAPES.unknown;
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.setAttribute('class', className ? `icon ${className}` : 'icon');
+  for (const [tag, attrs] of shapes) {
+    const shape = document.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries(attrs)) shape.setAttribute(key, String(value));
+    svg.append(shape);
+  }
+  return svg;
+}
+
+function setButtonLabel(btn, iconName, label) {
+  btn.replaceChildren(icon(iconName), el('span', { class: 'btn-label' }, label));
+}
+
+function iconButton(attrs, iconName, label) {
+  const btn = el('button', attrs);
+  setButtonLabel(btn, iconName, label);
+  return btn;
+}
+
+function setAlert(node, message) {
+  if (!node) return;
+  if (!message) {
+    node.replaceChildren();
+    return;
+  }
+  node.replaceChildren(icon('alert-triangle'), el('span', { class: 'alert-text' }, message));
+}
+
+/* ------------------------------------------------------------------ */
 /* Formatters                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -141,6 +317,28 @@ function fmtBytes(value) {
 function fmtCpu(value) {
   const n = toFinite(value);
   return n === null ? DASH : `${n.toFixed(1)}%`;
+}
+
+function fmtRatePct(value) {
+  const n = toFinite(value);
+  return n === null ? DASH : `${(n * 100).toFixed(1)}%`;
+}
+
+function fmtMs(value) {
+  const n = toFinite(value);
+  if (n === null) return DASH;
+  return `${Math.abs(n) >= 100 ? n.toFixed(0) : n.toFixed(1)} MS`;
+}
+
+function fmtDurationMs(value) {
+  const n = toFinite(value);
+  if (n === null || n < 0) return DASH;
+  if (n < 1000) return `${Math.round(n)}MS`;
+  const sec = n / 1000;
+  if (sec < 60) return `${Number(sec.toFixed(1))}S`;
+  const min = sec / 60;
+  if (min < 60) return `${Number(min.toFixed(1))}M`;
+  return `${Number((min / 60).toFixed(1))}H`;
 }
 
 function fmtUptime(value) {
@@ -192,10 +390,16 @@ function statusBadge(status) {
   return el('span', { class: `badge badge-${key}` }, label);
 }
 
+const STATUS_ICONS = { info: 'activity', ok: 'check-circle', error: 'x-circle' };
+
 function setStatus(node, message, kind = 'info') {
   if (!node) return;
-  node.textContent = message || '';
   node.className = message ? `status-region status-${kind}` : 'status-region';
+  if (!message) {
+    node.replaceChildren();
+    return;
+  }
+  node.replaceChildren(icon(STATUS_ICONS[kind] || 'activity'), el('span', { class: 'status-text' }, message));
 }
 
 /* ------------------------------------------------------------------ */
@@ -252,7 +456,7 @@ function loginErrorMessage(err) {
 
 function buildLoginView(message) {
   const errorBox = el('div', { class: 'alert alert-error', id: 'login-error', role: 'alert' });
-  if (message) errorBox.textContent = message;
+  if (message) setAlert(errorBox, message);
 
   const emailInput = el('input', {
     id: 'login-email',
@@ -279,16 +483,16 @@ function buildLoginView(message) {
   });
 
   const controls = [emailInput, passwordInput];
-  const submit = el('button', { type: 'submit', class: 'btn btn-primary btn-block', id: 'login-submit' }, 'SIGN IN');
+  const submit = iconButton({ type: 'submit', class: 'btn btn-primary btn-block', id: 'login-submit' }, 'sign-in', 'SIGN IN');
 
   const form = el('form', { id: 'login-form', class: 'login-form', novalidate: true },
     el('div', { class: 'field' },
       el('label', { for: 'login-email' }, 'EMAIL'),
       emailInput,
-      el('p', { class: 'help', id: 'login-help' }, 'USE YOUR ZLAMBDA ACCOUNT — THE SESSION COOKIE IS HTTPONLY.'),
+      el('p', { class: 'help help-icon', id: 'login-help' }, icon('shield'), el('span', {}, 'USE YOUR ZLAMBDA ACCOUNT — THE SESSION COOKIE IS HTTPONLY.')),
     ),
     el('div', { class: 'field' },
-      el('label', { for: 'login-password' }, 'PASSWORD'),
+      el('label', { for: 'login-password' }, icon('key'), 'PASSWORD'),
       passwordInput,
     ),
     errorBox,
@@ -298,23 +502,23 @@ function buildLoginView(message) {
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (form.dataset.busy === '1') return;
-    errorBox.textContent = '';
+    setAlert(errorBox, '');
     const email = emailInput.value.trim();
     const password = passwordInput.value;
     if (!email) {
-      errorBox.textContent = 'EMAIL IS REQUIRED';
+      setAlert(errorBox, 'EMAIL IS REQUIRED');
       emailInput.focus();
       return;
     }
     if (!password) {
-      errorBox.textContent = 'PASSWORD IS REQUIRED';
+      setAlert(errorBox, 'PASSWORD IS REQUIRED');
       passwordInput.focus();
       return;
     }
     form.dataset.busy = '1';
     for (const control of controls) control.disabled = true;
     submit.disabled = true;
-    submit.textContent = 'SIGNING IN…';
+    setButtonLabel(submit, 'sign-in', 'SIGNING IN…');
     try {
       await api('/auth/login', { method: 'POST', body: { email, password } });
       if (!form.isConnected) return;
@@ -323,12 +527,12 @@ function buildLoginView(message) {
       return;
     } catch (err) {
       if (!form.isConnected) return;
-      errorBox.textContent = loginErrorMessage(err);
+      setAlert(errorBox, loginErrorMessage(err));
     }
     form.dataset.busy = '0';
     for (const control of controls) control.disabled = false;
     submit.disabled = false;
-    submit.textContent = 'SIGN IN';
+    setButtonLabel(submit, 'sign-in', 'SIGN IN');
     if (!emailInput.value.trim()) emailInput.focus();
     else {
       passwordInput.focus();
@@ -338,7 +542,7 @@ function buildLoginView(message) {
 
   const wrap = el('div', { class: 'login-wrap' },
     el('div', { class: 'login-brand' },
-      el('span', { class: 'logo' }, 'ZLAMBDA'),
+      el('span', { class: 'logo' }, icon('zap'), 'ZLAMBDA'),
       el('span', { class: 'login-brand-sub' }, 'ADMIN CONSOLE // DYNAMIC RELEASE GATEWAY'),
     ),
     el('section', { class: 'panel login-panel', 'aria-labelledby': 'login-title' },
@@ -353,7 +557,7 @@ function buildLoginView(message) {
 }
 
 async function boot() {
-  app.replaceChildren(el('div', { class: 'boot-screen' }, 'CHECKING SESSION…'));
+  app.replaceChildren(el('div', { class: 'boot-screen' }, icon('refresh'), el('span', {}, 'CHECKING SESSION…')));
   try {
     await api('/auth/me');
     enterApp();
@@ -382,31 +586,31 @@ function enterApp() {
 }
 
 function buildShell() {
-  const dashLink = el('a', { class: 'nav-tab', href: '#/dashboard', 'data-view': 'dashboard' }, 'DASHBOARD');
-  const servicesLink = el('a', { class: 'nav-tab', href: '#/services', 'data-view': 'services' }, 'MANAGE SERVICES');
-  const logoutBtn = el('button', { type: 'button', class: 'btn btn-light', id: 'logout-btn' }, 'LOGOUT');
+  const dashLink = el('a', { class: 'nav-tab', href: '#/dashboard', 'data-view': 'dashboard' }, icon('dashboard'), 'DASHBOARD');
+  const servicesLink = el('a', { class: 'nav-tab', href: '#/services', 'data-view': 'services' }, icon('layers'), 'MANAGE SERVICES');
+  const logoutBtn = iconButton({ type: 'button', class: 'btn btn-light', id: 'logout-btn' }, 'logout', 'LOGOUT');
   logoutBtn.addEventListener('click', async () => {
     if (logoutBtn.dataset.busy === '1') return;
     logoutBtn.dataset.busy = '1';
     logoutBtn.disabled = true;
-    logoutBtn.textContent = 'LOGGING OUT…';
+    setButtonLabel(logoutBtn, 'logout', 'LOGGING OUT…');
     try {
       await api('/auth/logout', { method: 'POST' });
     } catch {
       /* still clear the UI and return to the login screen */
     }
     logoutBtn.disabled = false;
-    logoutBtn.textContent = 'LOGOUT';
+    setButtonLabel(logoutBtn, 'logout', 'LOGOUT');
     delete logoutBtn.dataset.busy;
     showLogin('');
   });
 
   const header = el('header', { class: 'site-header' },
     el('div', { class: 'header-inner' },
-      el('a', { class: 'logo', href: '#/dashboard', 'aria-label': 'ZLAMBDA dashboard' }, 'ZLAMBDA'),
+      el('a', { class: 'logo', href: '#/dashboard', 'aria-label': 'ZLAMBDA dashboard' }, icon('zap'), 'ZLAMBDA'),
       el('nav', { class: 'nav', 'aria-label': 'Primary' }, dashLink, servicesLink),
       el('div', { class: 'header-right' },
-        el('span', { class: 'admin-tag' }, 'ADMIN'),
+        el('span', { class: 'admin-tag' }, icon('shield'), 'ADMIN'),
         logoutBtn,
       ),
     ),
@@ -414,9 +618,11 @@ function buildShell() {
 
   const view = el('main', { class: 'view', id: 'view' });
   view.addEventListener('click', (event) => {
-    if (services && services.armedBtn && event.target !== services.armedBtn) {
-      disarmDelete(services);
-    }
+    if (!services || !services.armedBtn) return;
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    const inside = path.includes(services.armedBtn)
+      || (event.target instanceof Node && services.armedBtn.contains(event.target));
+    if (!inside) disarmDelete(services);
   });
 
   const footer = el('footer', { class: 'site-footer' },
@@ -483,39 +689,45 @@ function isStaleDashboard(d, seq) {
   return dash !== d || !d.alive || d.seq !== seq || seq !== renderSeq;
 }
 
+function buildMetricGrid(defs, label) {
+  const refs = {};
+  const grid = el('section', { class: 'metrics', 'aria-label': label });
+  for (const def of defs) {
+    const value = el('div', { class: 'metric-value' }, DASH);
+    const sub = el('div', { class: 'metric-sub' }, def.sub);
+    grid.append(el('article', { class: 'metric-card' },
+      el('div', { class: 'metric-label' }, icon(def.icon), def.label),
+      value,
+      sub,
+    ));
+    refs[def.key] = { value, sub };
+  }
+  return { grid, refs };
+}
+
 function setupDashboard(seq) {
-  const refreshBtn = el('button', { type: 'button', class: 'btn btn-light', id: 'dash-refresh' }, 'REFRESH');
+  const refreshBtn = iconButton({ type: 'button', class: 'btn btn-light', id: 'dash-refresh' }, 'refresh', 'REFRESH');
   const updatedEl = el('span', { class: 'updated-tag', id: 'dash-updated' }, 'LAST UPDATED —');
   const statusEl = el('div', { class: 'status-region', id: 'dash-status', role: 'status', 'aria-live': 'polite' });
 
   const pageHead = el('div', { class: 'page-head' },
     el('div', {},
-      el('h1', { class: 'page-title' }, 'DASHBOARD'),
+      el('h1', { class: 'page-title' }, icon('dashboard'), 'DASHBOARD'),
       el('p', { class: 'page-sub' }, 'SERVICE METRICS + RUNNING SERVICES'),
     ),
     el('div', { class: 'page-actions' }, updatedEl, refreshBtn),
   );
 
-  const cardDefs = [
-    { key: 'running', label: 'RUNNING', sub: 'SERVICES ONLINE' },
-    { key: 'cpu', label: 'CPU', sub: 'TOTAL SERVICE CPU' },
-    { key: 'memory', label: 'MEMORY', sub: 'TOTAL SERVICE MEMORY' },
-    { key: 'control', label: 'CONTROL PLANE', sub: 'RSS MEMORY' },
-    { key: 'restarts', label: 'RESTARTS', sub: 'ALL SERVICES' },
-    { key: 'uptime', label: 'UPTIME', sub: 'CONTROL PLANE' },
-  ];
-  const cardRefs = {};
-  const cardsGrid = el('section', { class: 'metrics', 'aria-label': 'Service metrics' });
-  for (const def of cardDefs) {
-    const value = el('div', { class: 'metric-value' }, DASH);
-    const sub = el('div', { class: 'metric-sub' }, def.sub);
-    cardsGrid.append(el('article', { class: 'metric-card' },
-      el('div', { class: 'metric-label' }, def.label),
-      value,
-      sub,
-    ));
-    cardRefs[def.key] = { value, sub };
-  }
+  const serviceCards = buildMetricGrid([
+    { key: 'running', label: 'RUNNING', icon: 'activity', sub: 'SERVICES ONLINE' },
+    { key: 'cpu', label: 'CPU', icon: 'cpu', sub: 'TOTAL SERVICE CPU' },
+    { key: 'memory', label: 'MEMORY', icon: 'hard-drive', sub: 'TOTAL SERVICE MEMORY' },
+    { key: 'control', label: 'CONTROL PLANE', icon: 'server', sub: 'RSS MEMORY' },
+    { key: 'restarts', label: 'RESTARTS', icon: 'refresh', sub: 'ALL SERVICES' },
+    { key: 'uptime', label: 'UPTIME', icon: 'clock', sub: 'CONTROL PLANE' },
+  ], 'Service metrics');
+  const cardRefs = serviceCards.refs;
+  const cardsGrid = serviceCards.grid;
 
   const tbody = el('tbody');
   const table = el('table', { class: 'data-table table-dashboard', 'aria-labelledby': 'dash-services-title' },
@@ -529,12 +741,46 @@ function setupDashboard(seq) {
   );
   const servicesPanel = el('section', { class: 'panel', 'aria-labelledby': 'dash-services-title' },
     el('div', { class: 'panel-head' },
-      el('h2', { id: 'dash-services-title' }, 'RUNNING SERVICES'),
+      el('h2', { id: 'dash-services-title' }, icon('server'), 'RUNNING SERVICES'),
     ),
     el('div', { class: 'table-wrap' }, table),
   );
 
-  shell.view.replaceChildren(pageHead, statusEl, cardsGrid, servicesPanel);
+  const dbCards = buildMetricGrid([
+    { key: 'dbCalls', label: 'DB CALLS', icon: 'activity', sub: 'NO DATA' },
+    { key: 'cacheRate', label: 'CACHE HIT RATE', icon: 'zap', sub: 'NO DATA' },
+    { key: 'cacheEntries', label: 'CACHE ENTRIES', icon: 'layers', sub: 'NO DATA' },
+    { key: 'firestore', label: 'FIRESTORE CALLS', icon: 'database', sub: 'NO DATA' },
+    { key: 'dbLatency', label: 'AVG DB LATENCY', icon: 'clock', sub: 'NO DATA' },
+    { key: 'dbErrors', label: 'DB ERRORS', icon: 'alert-triangle', sub: 'NO DATA' },
+  ], 'Database metrics');
+
+  const dbTbody = el('tbody');
+  const dbTable = el('table', { class: 'data-table table-db', 'aria-labelledby': 'db-ops-title' },
+    el('thead', {},
+      el('tr', {},
+        ['OPERATION', 'CALLS', 'ERRORS', 'AVG MS', 'MAX MS'].map((heading) => el('th', { scope: 'col' }, heading)),
+      ),
+    ),
+    dbTbody,
+  );
+  const dbPanel = el('section', { class: 'panel', id: 'db-ops-panel', 'aria-labelledby': 'db-ops-title' },
+    el('div', { class: 'panel-head' },
+      el('h2', { id: 'db-ops-title' }, icon('table'), 'DATABASE OPERATIONS'),
+    ),
+    el('div', { class: 'table-wrap' }, dbTable),
+  );
+
+  const dbSection = el('section', { class: 'db-section', id: 'db-section', 'aria-labelledby': 'db-title' },
+    el('div', { class: 'section-head' },
+      el('h2', { class: 'section-title', id: 'db-title' }, icon('database'), 'DATABASE ACTIVITY'),
+      el('p', { class: 'section-sub' }, 'Z-LAMBDA DB LAYER // FIRESTORE CACHE + TELEMETRY // SINCE START'),
+    ),
+    dbCards.grid,
+    dbPanel,
+  );
+
+  shell.view.replaceChildren(pageHead, statusEl, cardsGrid, servicesPanel, dbSection);
 
   const d = {
     seq,
@@ -546,7 +792,9 @@ function setupDashboard(seq) {
     routesError: null,
     updated: null,
     cardRefs,
+    dbCardRefs: dbCards.refs,
     tbody,
+    dbTbody,
     updatedEl,
     statusEl,
     refreshBtn,
@@ -556,6 +804,7 @@ function setupDashboard(seq) {
   refreshBtn.addEventListener('click', () => requestDashboardRefresh(d, true));
 
   renderDashboardCards(d);
+  renderDashboardDatabase(d);
   renderDashboardRoutes(d);
   renderUpdated(d);
 
@@ -573,7 +822,7 @@ function setupDashboard(seq) {
 function setDashBusy(d, busy) {
   if (!d.refreshBtn) return;
   d.refreshBtn.disabled = busy;
-  d.refreshBtn.textContent = busy ? 'REFRESHING…' : 'REFRESH';
+  setButtonLabel(d.refreshBtn, 'refresh', busy ? 'REFRESHING…' : 'REFRESH');
 }
 
 function requestDashboardRefresh(d, manual) {
@@ -636,6 +885,7 @@ async function runDashboardRefresh(d) {
   if (anyOk) d.updated = new Date();
 
   renderDashboardCards(d);
+  renderDashboardDatabase(d);
   renderDashboardRoutes(d);
   renderUpdated(d);
 
@@ -681,6 +931,91 @@ function renderDashboardCards(d) {
   d.cardRefs.control.sub.textContent = controlSub;
 }
 
+function renderDashboardDatabase(d) {
+  const m = isObject(d.metrics) ? d.metrics : null;
+  const db = m && isObject(m.database) ? m.database : null;
+  const refs = d.dbCardRefs;
+
+  if (!db) {
+    for (const key of Object.keys(refs)) {
+      refs[key].value.textContent = DASH;
+      refs[key].sub.textContent = 'NO DATA';
+    }
+  } else {
+    const cache = isObject(db.cache) ? db.cache : {};
+    const firestore = isObject(db.firestore) ? db.firestore : {};
+    const latency = isObject(db.latency) ? db.latency : {};
+
+    refs.dbCalls.value.textContent = fmtInt(db.requests);
+    refs.dbCalls.sub.textContent = `${fmtInt(db.errors)} ERRORS`;
+
+    refs.cacheRate.value.textContent = fmtRatePct(cache.hitRate);
+    refs.cacheRate.sub.textContent = `${fmtInt(cache.hits)} HITS / ${fmtInt(cache.misses)} MISSES`;
+
+    refs.cacheEntries.value.textContent = `${fmtInt(cache.entries)}/${fmtInt(cache.maxEntries)}`;
+    refs.cacheEntries.sub.textContent = `TTL ${fmtDurationMs(cache.ttlMs)}`;
+
+    refs.firestore.value.textContent = fmtInt(firestore.total);
+    refs.firestore.sub.textContent = `${fmtInt(firestore.reads)} READS / ${fmtInt(firestore.writes)} WRITES`;
+
+    refs.dbLatency.value.textContent = fmtMs(latency.avgMs);
+    const maxMs = toFinite(latency.maxMs);
+    refs.dbLatency.sub.textContent = maxMs === null ? 'MAX —' : `MAX ${fmtMs(maxMs)}`;
+
+    refs.dbErrors.value.textContent = fmtInt(db.errors);
+    refs.dbErrors.sub.textContent = 'SINCE START';
+  }
+
+  const tbody = d.dbTbody;
+  tbody.replaceChildren();
+
+  const ops = db && isObject(db.operations) ? db.operations : null;
+  const rows = [];
+  if (ops) {
+    for (const [name, value] of Object.entries(ops)) {
+      if (typeof name !== 'string' || name === '' || !isObject(value)) continue;
+      const calls = toFinite(value.calls);
+      rows.push({
+        name,
+        calls: value.calls,
+        errors: value.errors,
+        avgMs: value.avgMs,
+        maxMs: value.maxMs,
+        sortCalls: calls === null ? 0 : calls,
+      });
+    }
+  }
+  rows.sort((a, b) => {
+    if (b.sortCalls !== a.sortCalls) return b.sortCalls - a.sortCalls;
+    if (a.name < b.name) return -1;
+    if (a.name > b.name) return 1;
+    return 0;
+  });
+
+  if (rows.length === 0) {
+    const message = db ? 'NO DATABASE ACTIVITY YET.' : 'DATABASE METRICS UNAVAILABLE';
+    tbody.append(el('tr', { class: 'empty-row' },
+      el('td', { colspan: '5' },
+        el('div', { class: 'empty-state' },
+          icon('database', 'icon-xl'),
+          el('p', { class: 'empty-text' }, message),
+        ),
+      ),
+    ));
+    return;
+  }
+
+  for (const op of rows) {
+    tbody.append(el('tr', {},
+      el('td', { class: 'cell-op' }, op.name),
+      el('td', {}, fmtInt(op.calls)),
+      el('td', {}, fmtInt(op.errors)),
+      el('td', {}, fmtMs(op.avgMs)),
+      el('td', {}, fmtMs(op.maxMs)),
+    ));
+  }
+}
+
 function renderUpdated(d) {
   d.updatedEl.textContent = d.updated ? `LAST UPDATED ${fmtClock(d.updated)}` : 'LAST UPDATED —';
 }
@@ -688,7 +1023,7 @@ function renderUpdated(d) {
 function routeLink(route) {
   const value = typeof route === 'string' ? route : '';
   if (/^\/(?!\/)/.test(value)) {
-    return el('a', { class: 'route-link', href: value, target: '_blank', rel: 'noopener noreferrer' }, value);
+    return el('a', { class: 'route-link', href: value, target: '_blank', rel: 'noopener noreferrer' }, icon('external-link'), value);
   }
   return el('span', { class: 'route-text' }, fmtText(route));
 }
@@ -704,13 +1039,14 @@ function renderDashboardRoutes(d) {
   }
 
   if (d.routes.length === 0) {
-    const goBtn = el('button', { type: 'button', class: 'btn btn-primary', id: 'go-services' }, 'GO TO MANAGE SERVICES');
+    const goBtn = iconButton({ type: 'button', class: 'btn btn-primary', id: 'go-services' }, 'chevron-right', 'GO TO MANAGE SERVICES');
     goBtn.addEventListener('click', () => {
       location.hash = '#/services';
     });
     tbody.append(el('tr', { class: 'empty-row' },
       el('td', { colspan: '9' },
         el('div', { class: 'empty-state' },
+          icon('server', 'icon-xl'),
           el('p', { class: 'empty-text' }, 'NO SERVICES DEPLOYED. GO TO MANAGE SERVICES TO DEPLOY YOUR FIRST RELEASE.'),
           goBtn,
         ),
@@ -814,7 +1150,7 @@ function setFormBusy(st, busy, label) {
   for (const control of st.controls) control.disabled = busy;
   st.resetBtn.disabled = busy;
   st.submitBtn.disabled = busy;
-  st.submitBtn.textContent = busy ? label : SUBMIT_LABEL;
+  setButtonLabel(st.submitBtn, 'upload', busy ? label : SUBMIT_LABEL);
 }
 
 function resetDeployForm(st, { keepStatus = false } = {}) {
@@ -834,7 +1170,7 @@ function setupServices(seq) {
 
   const pageHead = el('div', { class: 'page-head' },
     el('div', {},
-      el('h1', { class: 'page-title' }, 'MANAGE SERVICES'),
+      el('h1', { class: 'page-title' }, icon('layers'), 'MANAGE SERVICES'),
       el('p', { class: 'page-sub' }, 'DEPLOY, REPLACE, OR DELETE GITHUB RELEASE SERVICES'),
     ),
   );
@@ -855,8 +1191,8 @@ function setupServices(seq) {
     wrap: 'off',
   });
 
-  const submitBtn = el('button', { type: 'submit', class: 'btn btn-primary', id: 'deploy-submit' }, SUBMIT_LABEL);
-  const resetBtn = el('button', { type: 'button', class: 'btn btn-secondary btn-small', id: 'form-reset' }, 'RESET FORM');
+  const submitBtn = iconButton({ type: 'submit', class: 'btn btn-primary', id: 'deploy-submit' }, 'upload', SUBMIT_LABEL);
+  const resetBtn = iconButton({ type: 'button', class: 'btn btn-secondary btn-small', id: 'form-reset' }, 'refresh', 'RESET FORM');
   const modeEl = el('span', { class: 'form-mode', id: 'form-mode' }, 'NEW SERVICE');
 
   const form = el('form', { id: 'deploy-form', class: 'deploy-form', novalidate: true, autocomplete: 'off' },
@@ -873,7 +1209,7 @@ function setupServices(seq) {
 
   const formPanel = el('section', { class: 'panel', id: 'deploy-panel', 'aria-labelledby': 'deploy-title' },
     el('div', { class: 'panel-head' },
-      el('h2', { id: 'deploy-title' }, 'DEPLOY / REPLACE SERVICE'),
+      el('h2', { id: 'deploy-title' }, icon('terminal'), 'DEPLOY / REPLACE SERVICE'),
       resetBtn,
     ),
     form,
@@ -891,7 +1227,7 @@ function setupServices(seq) {
   );
   const listPanel = el('section', { class: 'panel', 'aria-labelledby': 'services-table-title' },
     el('div', { class: 'panel-head' },
-      el('h2', { id: 'services-table-title' }, 'SERVICES'),
+      el('h2', { id: 'services-table-title' }, icon('server'), 'SERVICES'),
     ),
     el('div', { class: 'table-wrap' }, table),
   );
@@ -978,7 +1314,7 @@ function armDelete(st, route, btn) {
   disarmDelete(st);
   st.armed = route;
   st.armedBtn = btn;
-  btn.textContent = 'CONFIRM DELETE?';
+  setButtonLabel(btn, 'alert-triangle', 'CONFIRM DELETE?');
   btn.classList.remove('btn-danger');
   btn.classList.add('btn-confirm');
   btn.setAttribute('aria-label', `Confirm delete ${route}`);
@@ -995,7 +1331,7 @@ function disarmDelete(st) {
   }
   if (st.armedBtn) {
     const route = st.armed === null || st.armed === undefined ? '' : st.armed;
-    st.armedBtn.textContent = 'DELETE';
+    setButtonLabel(st.armedBtn, 'trash', 'DELETE');
     st.armedBtn.classList.remove('btn-confirm');
     st.armedBtn.classList.add('btn-danger');
     st.armedBtn.setAttribute('aria-label', `Delete ${route}`);
@@ -1019,6 +1355,7 @@ function renderServicesTable(st) {
     st.tbody.append(el('tr', { class: 'empty-row' },
       el('td', { colspan: '7' },
         el('div', { class: 'empty-state' },
+          icon('server', 'icon-xl'),
           el('p', { class: 'empty-text' }, 'NO SERVICES FOUND.'),
         ),
       ),
@@ -1029,20 +1366,20 @@ function renderServicesTable(st) {
   for (const entry of st.routes) {
     const route = typeof entry.route === 'string' ? entry.route : '';
 
-    const editBtn = el('button', {
+    const editBtn = iconButton({
       type: 'button',
       class: 'btn btn-secondary btn-small',
       'data-action': 'edit',
       'aria-label': `Edit ${route}`,
       disabled: st.busy ? true : undefined,
-    }, 'EDIT');
-    const delBtn = el('button', {
+    }, 'edit', 'EDIT');
+    const delBtn = iconButton({
       type: 'button',
       class: 'btn btn-danger btn-small',
       'data-action': 'delete',
       'aria-label': `Delete ${route}`,
       disabled: st.busy ? true : undefined,
-    }, 'DELETE');
+    }, 'trash', 'DELETE');
     st.actionButtons.push(editBtn, delBtn);
 
     editBtn.addEventListener('click', () => {
@@ -1204,7 +1541,7 @@ async function deleteService(st, route, delBtn, editBtn) {
   const seq = renderSeq;
   st.deleting = route;
   delBtn.disabled = true;
-  delBtn.textContent = 'DELETING…';
+  setButtonLabel(delBtn, 'trash', 'DELETING…');
   if (editBtn) editBtn.disabled = true;
   for (const btn of st.actionButtons) btn.disabled = true;
   setStatus(st.statusEl, `DELETING ${route}…`, 'info');

@@ -69,6 +69,41 @@ noscript p {
   letter-spacing: 0.06em;
 }
 
+/* ---------- icons ---------- */
+
+.icon {
+  display: inline-block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  vertical-align: -0.15em;
+}
+
+.icon-xs {
+  width: 12px;
+  height: 12px;
+}
+
+.icon-sm {
+  width: 13px;
+  height: 13px;
+}
+
+.icon-xl {
+  width: 30px;
+  height: 30px;
+}
+
+.btn .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.btn-small .icon {
+  width: 13px;
+  height: 13px;
+}
+
 /* ---------- shell ---------- */
 
 .app {
@@ -97,7 +132,9 @@ noscript p {
 }
 
 .logo {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   background: var(--w);
   color: var(--b);
   border: 2px solid var(--w);
@@ -108,6 +145,11 @@ noscript p {
   line-height: 1.1;
   text-decoration: none;
   white-space: nowrap;
+}
+
+.logo .icon {
+  width: 18px;
+  height: 18px;
 }
 
 .logo:hover {
@@ -123,7 +165,10 @@ noscript p {
 }
 
 .nav-tab {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
   background: var(--b);
   color: var(--w);
   border: 2px solid var(--w);
@@ -134,6 +179,11 @@ noscript p {
   line-height: 1.2;
   text-decoration: none;
   white-space: nowrap;
+}
+
+.nav-tab .icon {
+  width: 14px;
+  height: 14px;
 }
 
 .nav-tab:hover {
@@ -156,12 +206,20 @@ noscript p {
 }
 
 .admin-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 2px dashed var(--w);
   padding: 5px 8px;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.14em;
   line-height: 1.2;
+}
+
+.admin-tag .icon {
+  width: 13px;
+  height: 13px;
 }
 
 .site-footer {
@@ -197,10 +255,16 @@ noscript p {
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 10px;
   padding: 24px;
   text-align: center;
   font-weight: 700;
   letter-spacing: 0.12em;
+}
+
+.boot-screen .icon {
+  width: 20px;
+  height: 20px;
 }
 
 /* ---------- page heading ---------- */
@@ -215,11 +279,19 @@ noscript p {
 }
 
 .page-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   margin: 0;
   font-size: clamp(28px, 5vw, 44px);
   font-weight: 800;
   line-height: 1;
   letter-spacing: 0.04em;
+}
+
+.page-title .icon {
+  width: clamp(26px, 3.6vw, 38px);
+  height: clamp(26px, 3.6vw, 38px);
 }
 
 .page-sub {
@@ -353,6 +425,9 @@ noscript p {
 /* ---------- status region ---------- */
 
 .status-region {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
   margin: 0 0 18px;
   padding: 11px 14px;
   border: 2px solid var(--w);
@@ -363,6 +438,17 @@ noscript p {
   letter-spacing: 0.04em;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.status-region > .icon {
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+}
+
+.status-text {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .status-region:empty {
@@ -410,6 +496,9 @@ noscript p {
 }
 
 .metric-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   align-self: flex-start;
   padding: 3px 7px;
   background: var(--b);
@@ -418,6 +507,11 @@ noscript p {
   font-weight: 700;
   letter-spacing: 0.12em;
   line-height: 1.3;
+}
+
+.metric-label .icon {
+  width: 13px;
+  height: 13px;
 }
 
 .metric-value {
@@ -458,11 +552,19 @@ noscript p {
 }
 
 .panel-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   margin: 0;
   font-size: 17px;
   font-weight: 800;
   letter-spacing: 0.08em;
   line-height: 1.25;
+}
+
+.panel-head h2 .icon {
+  width: 18px;
+  height: 18px;
 }
 
 .panel a {
@@ -476,7 +578,68 @@ noscript p {
 }
 
 .route-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-weight: 700;
+}
+
+.route-link .icon {
+  width: 12px;
+  height: 12px;
+}
+
+/* ---------- database activity ---------- */
+
+.db-section {
+  margin-top: 10px;
+  padding-top: 26px;
+  border-top: 2px solid var(--w);
+}
+
+.section-head {
+  margin-bottom: 16px;
+}
+
+.section-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: clamp(22px, 3vw, 28px);
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  line-height: 1.1;
+}
+
+.section-title .icon {
+  width: 26px;
+  height: 26px;
+}
+
+.section-sub {
+  margin: 8px 0 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  line-height: 1.5;
+}
+
+.db-section .metrics {
+  margin-bottom: 24px;
+}
+
+.db-section .panel:last-child {
+  margin-bottom: 0;
+}
+
+.table-db {
+  min-width: 640px;
+}
+
+.cell-op {
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 /* ---------- tables ---------- */
@@ -632,10 +795,18 @@ noscript p {
 }
 
 .field label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.1em;
   line-height: 1.3;
+}
+
+.field label .icon {
+  width: 13px;
+  height: 13px;
 }
 
 .input {
@@ -691,6 +862,18 @@ noscript p {
   line-height: 1.45;
 }
 
+.help-icon {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.help-icon .icon {
+  width: 13px;
+  height: 13px;
+  margin-top: 2px;
+}
+
 .form-actions {
   display: flex;
   align-items: center;
@@ -736,6 +919,11 @@ noscript p {
   font-size: 22px;
 }
 
+.login-brand .logo .icon {
+  width: 22px;
+  height: 22px;
+}
+
 .login-brand-sub {
   font-size: 12px;
   font-weight: 700;
@@ -772,6 +960,9 @@ noscript p {
 }
 
 .alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
   padding: 10px 12px;
   background: var(--w);
   color: var(--b);
@@ -781,6 +972,17 @@ noscript p {
   font-weight: 700;
   letter-spacing: 0.04em;
   overflow-wrap: anywhere;
+}
+
+.alert > .icon {
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+}
+
+.alert-text {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .alert:empty {
@@ -837,13 +1039,35 @@ noscript p {
 
   .nav-tab {
     flex: 1;
+    gap: 5px;
+    padding: 8px 6px;
+    font-size: 12px;
+    letter-spacing: 0.04em;
     text-align: center;
+  }
+
+  .nav-tab .icon {
+    width: 13px;
+    height: 13px;
   }
 
   .header-right {
     margin-left: 0;
     width: 100%;
     justify-content: space-between;
+  }
+
+  .page-title {
+    gap: 10px;
+  }
+
+  .section-title {
+    gap: 8px;
+  }
+
+  .section-title .icon {
+    width: 22px;
+    height: 22px;
   }
 }
 

@@ -4,6 +4,10 @@ import { createStateStore } from './state/index.js';
 import { ServiceManager } from './service-manager.js';
 import { startControlServer } from './control-server.js';
 import { createAuthService } from './auth.js';
+import { createFirestoreClient } from './firestore.js';
+import { DatabaseManager } from './database-manager.js';
+import { DbTelemetry } from './db-telemetry.js';
+import { FirestoreCompat } from './firestore-compat.js';
 
 async function main() {
   const logger = console;
@@ -20,6 +24,7 @@ async function main() {
   let manager = null;
   let control = null;
   let auth = null;
+  let databases = null;
   let shuttingDown = false;
   let booting = true;
 
@@ -37,6 +42,11 @@ async function main() {
       if (manager) await manager.shutdown();
     } catch (err) {
       logger.warn?.(`[zlambda] service manager shutdown error: ${err?.message || err}`);
+    }
+    try {
+      if (databases) await databases.close();
+    } catch (err) {
+      logger.warn?.(`[zlambda] databases close error: ${err?.message || err}`);
     }
     try {
       if (auth) await auth.close();
@@ -76,7 +86,15 @@ async function main() {
     });
     await caddy.waitReady(config.caddyReadyTimeoutMs);
 
-    auth = createAuthService(config, { logger });
+    const telemetry = new DbTelemetry({
+      ttlMs: config.dbCacheTtlMs,
+      maxEntries: config.dbCacheMaxEntries,
+    });
+    const firestore = createFirestoreClient(config, {
+      logger,
+      onRequest: (event) => telemetry.recordFirestore(event.kind),
+    });
+    auth = createAuthService(config, { logger, firestore });
     await auth.init();
     if (config.bootstrapEmail && config.bootstrapPassword) {
       const seeded = await auth.seedUser({
@@ -90,9 +108,20 @@ async function main() {
       }
     }
 
+    databases = new DatabaseManager({ config, firestore, logger, telemetry });
+    await databases.init();
+    const firestoreCompat = new FirestoreCompat({ firestore, logger });
     const store = createStateStore(config, { logger });
     manager = new ServiceManager({ config, caddy, store, logger });
-    control = await startControlServer({ config, manager, auth, logger });
+    control = await startControlServer({
+      config,
+      manager,
+      auth,
+      databases,
+      firestore,
+      firestoreCompat,
+      logger,
+    });
     await caddy.ensureControlRoutes();
 
     logger.log?.(`[zlambda] Control plane listening on http://${config.controlHost}:${config.controlPort}`);

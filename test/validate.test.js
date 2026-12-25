@@ -17,7 +17,9 @@ test('validateRoute accepts valid single-segment lowercase routes', () => {
   assert.equal(validateRoute('/my-app_1.2'), '/my-app_1.2');
   assert.equal(validateRoute('/0start'), '/0start');
   assert.equal(validateRoute(`/${'a'.repeat(63)}`), `/${'a'.repeat(63)}`);
-  assert.equal(RESERVED_ROUTES.size, 5);
+  assert.equal(RESERVED_ROUTES.size, 7);
+  assert.equal(RESERVED_ROUTES.has('/db'), true);
+  assert.equal(RESERVED_ROUTES.has('/v1'), true);
 });
 
 test('validateRoute rejects invalid routes with ValidationError', () => {
@@ -31,7 +33,7 @@ test('validateRoute rejects invalid routes with ValidationError', () => {
 });
 
 test('validateRoute rejects every reserved route', () => {
-  for (const reserved of ['/_admin', '/ui', '/mcp', '/oauth', '/.well-known']) {
+  for (const reserved of ['/_admin', '/ui', '/db', '/v1', '/mcp', '/oauth', '/.well-known']) {
     assert.throws(() => validateRoute(reserved), (err) => {
       assert.ok(err instanceof ValidationError);
       assert.match(err.message, /reserved/i);

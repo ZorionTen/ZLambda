@@ -65,8 +65,8 @@ test('buildServiceEnv keeps only allowlisted host vars and hides secrets', () =>
     TMPDIR: '/tmp/x',
     SSL_CERT_FILE: '/etc/ssl/cert.pem',
     LD_LIBRARY_PATH: '/opt/lib',
-    GOOGLE_SERVICE_ACCOUNT_JSON: '{"client_email":"decoy@example.com","private_key":"decoy"}',
-    GOOGLE_SHEET_ID: 'decoy-sheet-id',
+    FIREBASE_SERVICE_ACCOUNT_JSON: '{"project_id":"decoy","client_email":"decoy@example.com","private_key":"decoy"}',
+    FIREBASE_PROJECT_ID: 'decoy-project',
     BOOTSTRAP_PASSWORD: 'super-secret-bootstrap',
     OAUTH_SECRET: 'super-secret-oauth',
     GITHUB_TOKEN: 'ghp_secret',
@@ -90,8 +90,8 @@ test('buildServiceEnv keeps only allowlisted host vars and hides secrets', () =>
     HOSTNAME: '127.0.0.1',
     BIND_HOST: '127.0.0.1',
   });
-  assert.equal('GOOGLE_SERVICE_ACCOUNT_JSON' in env, false);
-  assert.equal('GOOGLE_SHEET_ID' in env, false);
+  assert.equal('FIREBASE_SERVICE_ACCOUNT_JSON' in env, false);
+  assert.equal('FIREBASE_PROJECT_ID' in env, false);
   assert.equal('BOOTSTRAP_PASSWORD' in env, false);
   assert.equal('OAUTH_SECRET' in env, false);
   assert.equal('GITHUB_TOKEN' in env, false);
@@ -235,7 +235,7 @@ test('CaddyClient.ensureControlRoutes installs control routes with one atomic PA
     assert.equal(JSON.stringify(installed).includes('Bearer'), false);
     assert.deepEqual(adminProxy.match, [{ path: ['/_admin', '/_admin/*'] }]);
     assert.equal(adminProxy.handle[0].upstreams[0].dial, '127.0.0.1:9000');
-    assert.deepEqual(pub.match, [{ path: ['/', '/ui', '/ui/*', '/auth/*', '/mcp', '/oauth/*', '/.well-known/*'] }]);
+    assert.deepEqual(pub.match, [{ path: ['/', '/ui', '/ui/*', '/auth/*', '/db/*', '/mcp', '/oauth/*', '/.well-known/*'] }]);
     assert.equal(pub.handle[0].upstreams[0].dial, '127.0.0.1:9000');
     assert.deepEqual(service, existingService);
     assert.deepEqual(admin.stored, installed);
@@ -473,12 +473,9 @@ function makeConfig(dir, overrides = {}) {
     restartMaxDelayMs: 200,
     downloadTimeoutMs: 5000,
     caddyReadyTimeoutMs: 5000,
-    authBackend: 'file',
-    authFile: path.join(dir, 'state', 'auth.json'),
-    googleSheetId: '',
-    googleServiceAccountJson: '',
-    googleSheetUsersTab: 'Users',
-    googleSheetSessionsTab: 'Sessions',
+    firebaseProjectId: 'zlambda-test',
+    firebaseServiceAccountJson: '{"project_id":"zlambda-test","client_email":"test@example.com","private_key":"placeholder"}',
+    firestoreDatabaseId: '(default)',
     oauthSecret: 'y'.repeat(20),
     bootstrapEmail: '',
     bootstrapPassword: '',

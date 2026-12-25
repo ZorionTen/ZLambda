@@ -5,18 +5,18 @@ import { loadConfig, ROOT_DIR } from '../src/config.js';
 
 const OAUTH_SECRET = 'test-oauth-secret-1234567890';
 const SERVICE_ACCOUNT = JSON.stringify({
-  client_email: 'zlambda-auth@example.iam.gserviceaccount.com',
+  type: 'service_account',
+  project_id: 'zlambda-test',
+  client_email: 'zlambda-firestore@zlambda-test.iam.gserviceaccount.com',
   private_key: 'test-placeholder-private-key',
 });
 const SERVICE_ACCOUNT_B64 = Buffer.from(SERVICE_ACCOUNT, 'utf8').toString('base64');
+
 const fileEnv = (overrides = {}) => ({
   STATE_BACKEND: 'file',
   OAUTH_SECRET,
-  ...overrides,
-});
-const googleEnv = (overrides = {}) => ({
-  GOOGLE_SHEET_ID: 'placeholder-sheet-id',
-  GOOGLE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT,
+  FIREBASE_PROJECT_ID: 'zlambda-test',
+  FIREBASE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT,
   ...overrides,
 });
 
@@ -35,12 +35,12 @@ test('loadConfig returns documented defaults for file backend', () => {
   assert.equal(config.bootstrapPassword, '');
   assert.equal(config.sessionCookieName, 'zsession');
   assert.equal(config.sessionTtlMs, 7 * 24 * 60 * 60 * 1000);
-  assert.equal(config.authBackend, 'file');
-  assert.equal(config.authFile, '/tmp/zlambda/auth.json');
-  assert.equal(config.googleSheetId, '');
-  assert.equal(config.googleServiceAccountJson, '');
-  assert.equal(config.googleSheetUsersTab, 'Users');
-  assert.equal(config.googleSheetSessionsTab, 'Sessions');
+  assert.equal(config.dbCacheTtlMs, 15000);
+  assert.equal(config.dbCacheMaxEntries, 500);
+  assert.equal(config.firebaseProjectId, 'zlambda-test');
+  assert.equal(config.firebaseServiceAccountJson, SERVICE_ACCOUNT);
+  assert.equal(config.firestoreDatabaseId, '(default)');
+  assert.equal('databaseUrl' in config, false);
   assert.equal('adminSecret' in config, false);
   assert.equal(config.publicUrl, 'http://127.0.0.1:10000');
   assert.equal(config.githubToken, '');
@@ -65,14 +65,58 @@ test('loadConfig returns documented defaults for file backend', () => {
   assert.equal(config.restartMaxDelayMs, 30000);
 });
 
+test('loadConfig requires FIREBASE_PROJECT_ID and FIREBASE_SERVICE_ACCOUNT_JSON', () => {
+  const noProject = fileEnv();
+  delete noProject.FIREBASE_PROJECT_ID;
+  assert.throws(() => loadConfig(noProject), /FIREBASE_PROJECT_ID/);
+  assert.throws(() => loadConfig(fileEnv({ FIREBASE_PROJECT_ID: '   ' })), /FIREBASE_PROJECT_ID/);
+  assert.throws(() => loadConfig(fileEnv({ FIREBASE_PROJECT_ID: null })), /FIREBASE_PROJECT_ID/);
+
+  const noSa = fileEnv();
+  delete noSa.FIREBASE_SERVICE_ACCOUNT_JSON;
+  assert.throws(() => loadConfig(noSa), /FIREBASE_SERVICE_ACCOUNT_JSON/);
+  assert.throws(() => loadConfig(fileEnv({ FIREBASE_SERVICE_ACCOUNT_JSON: '  ' })), /FIREBASE_SERVICE_ACCOUNT_JSON/);
+
+  for (const bad of [
+    'not-json-or-base64',
+    '{}',
+    '[]',
+    JSON.stringify({ project_id: 'p', client_email: 'a@b.c' }),
+    JSON.stringify({ project_id: 'p', private_key: 'super-secret-key-value' }),
+    JSON.stringify({ client_email: 'a@b.c', private_key: 'super-secret-key-value' }),
+    Buffer.from('{"bad":true}', 'utf8').toString('base64'),
+  ]) {
+    let caught = null;
+    try {
+      loadConfig(fileEnv({ FIREBASE_SERVICE_ACCOUNT_JSON: bad }));
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, bad.slice(0, 40));
+    assert.match(caught.message, /FIREBASE_SERVICE_ACCOUNT_JSON/);
+    assert.equal(caught.message.includes('super-secret-key-value'), false);
+  }
+
+  const b64 = loadConfig(fileEnv({ FIREBASE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT_B64 }));
+  assert.equal(b64.firebaseServiceAccountJson, SERVICE_ACCOUNT_B64);
+});
+
+test('loadConfig parses FIRESTORE_DATABASE_ID', () => {
+  assert.equal(loadConfig(fileEnv()).firestoreDatabaseId, '(default)');
+  assert.equal(loadConfig(fileEnv({ FIRESTORE_DATABASE_ID: '   ' })).firestoreDatabaseId, '(default)');
+  assert.equal(loadConfig(fileEnv({ FIRESTORE_DATABASE_ID: ' custom-db ' })).firestoreDatabaseId, 'custom-db');
+});
+
 test('loadConfig requires OAUTH_SECRET with at least 16 characters', () => {
+  const base = fileEnv();
+  delete base.OAUTH_SECRET;
   assert.throws(
-    () => loadConfig({ STATE_BACKEND: 'file' }),
+    () => loadConfig(base),
     /OAUTH_SECRET is required and must be at least 16 characters long/,
   );
   for (const bad of ['', 'short', 'x'.repeat(15), null, 12345]) {
     assert.throws(
-      () => loadConfig({ STATE_BACKEND: 'file', OAUTH_SECRET: bad }),
+      () => loadConfig(fileEnv({ OAUTH_SECRET: bad })),
       /OAUTH_SECRET is required and must be at least 16 characters long/,
       `OAUTH_SECRET=${JSON.stringify(bad)}`,
     );
@@ -137,111 +181,34 @@ test('loadConfig parses SESSION_TTL_MS', () => {
   }
 });
 
-test('loadConfig resolves authFile and Google Sheets tab names', () => {
-  assert.equal(
-    loadConfig(fileEnv({ STATE_DIR: '/tmp/custom-state' })).authFile,
-    '/tmp/custom-state/auth.json',
-  );
-  assert.equal(
-    loadConfig(fileEnv({ STATE_DIR: '/tmp/custom-state', AUTH_FILE: '/var/lib/zlambda-auth.json' })).authFile,
-    '/var/lib/zlambda-auth.json',
-  );
-  assert.equal(
-    loadConfig(fileEnv({ STATE_DIR: '/tmp/custom-state', AUTH_FILE: '   ' })).authFile,
-    '/tmp/custom-state/auth.json',
-  );
-  assert.equal(
-    loadConfig(fileEnv({ STATE_DIR: '/tmp/custom-state', AUTH_FILE: 'relative-auth.json' })).authFile,
-    path.resolve('relative-auth.json'),
-  );
-  const customTabs = loadConfig(fileEnv(googleEnv({
-    GOOGLE_SHEET_USERS_TAB: '  Accounts ',
-    GOOGLE_SHEET_SESSIONS_TAB: '  Logins ',
-  })));
-  assert.equal(customTabs.googleSheetUsersTab, 'Accounts');
-  assert.equal(customTabs.googleSheetSessionsTab, 'Logins');
-  const defaultTabs = loadConfig(fileEnv(googleEnv({
-    GOOGLE_SHEET_USERS_TAB: ' ',
-    GOOGLE_SHEET_SESSIONS_TAB: '',
-  })));
-  assert.equal(defaultTabs.googleSheetUsersTab, 'Users');
-  assert.equal(defaultTabs.googleSheetSessionsTab, 'Sessions');
+test('loadConfig parses DB cache settings', () => {
+  assert.equal(loadConfig(fileEnv()).dbCacheTtlMs, 15000);
+  assert.equal(loadConfig(fileEnv()).dbCacheMaxEntries, 500);
+  assert.equal(loadConfig(fileEnv({ DB_CACHE_TTL_MS: '0' })).dbCacheTtlMs, 0);
+  assert.equal(loadConfig(fileEnv({ DB_CACHE_TTL_MS: '3600000' })).dbCacheTtlMs, 3600000);
+  assert.equal(loadConfig(fileEnv({ DB_CACHE_MAX_ENTRIES: '1' })).dbCacheMaxEntries, 1);
+  assert.equal(loadConfig(fileEnv({ DB_CACHE_MAX_ENTRIES: '10000' })).dbCacheMaxEntries, 10000);
+  for (const bad of ['-1', 'abc', '1.5', '', ' ', '3600001', '1e3']) {
+    assert.throws(() => loadConfig(fileEnv({ DB_CACHE_TTL_MS: bad })), /Invalid DB_CACHE_TTL_MS/, JSON.stringify(bad));
+  }
+  for (const bad of ['0', '-1', 'abc', '1.5', '', ' ', '10001', '1e3']) {
+    assert.throws(() => loadConfig(fileEnv({ DB_CACHE_MAX_ENTRIES: bad })), /Invalid DB_CACHE_MAX_ENTRIES/, JSON.stringify(bad));
+  }
 });
 
-test('loadConfig validates Google Sheets auth configuration', () => {
-  const config = loadConfig(fileEnv(googleEnv()));
-  assert.equal(config.authBackend, 'google-sheets');
-  assert.equal(config.googleSheetId, 'placeholder-sheet-id');
-  assert.equal(config.googleServiceAccountJson, SERVICE_ACCOUNT);
-
-  const b64 = loadConfig(fileEnv(googleEnv({ GOOGLE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT_B64 })));
-  assert.equal(b64.authBackend, 'google-sheets');
-
-  for (const env of [
-    { GOOGLE_SHEET_ID: 'placeholder-sheet-id' },
-    { GOOGLE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT },
-    { GOOGLE_SHEET_ID: 'placeholder-sheet-id', GOOGLE_SERVICE_ACCOUNT_JSON: '' },
-    { GOOGLE_SHEET_ID: '   ', GOOGLE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT },
-  ]) {
-    assert.throws(
-      () => loadConfig(fileEnv(env)),
-      /GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON must be set together/,
-      JSON.stringify(Object.keys(env)),
-    );
-  }
-
-  for (const bad of [
-    'not json or base64',
-    '{}',
-    JSON.stringify({ client_email: 'a@b.c' }),
-    JSON.stringify({ private_key: 'key' }),
-    JSON.stringify({ client_email: 'a@b.c', private_key: '   ' }),
-    Buffer.from('{"bad":true}', 'utf8').toString('base64'),
-    '[]',
-  ]) {
-    assert.throws(
-      () => loadConfig(fileEnv({ GOOGLE_SHEET_ID: 'sheet', GOOGLE_SERVICE_ACCOUNT_JSON: bad })),
-      /GOOGLE_SERVICE_ACCOUNT_JSON/,
-      bad.slice(0, 40),
-    );
-  }
-  // Errors must never echo the supplied credential material.
-  let caught;
-  try {
-    loadConfig(fileEnv({
-      GOOGLE_SHEET_ID: 'sheet',
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ private_key: 'SUPER-SECRET-KEY' }),
-    }));
-  } catch (err) {
-    caught = err;
-  }
-  assert.ok(caught);
-  assert.equal(caught.message.includes('SUPER-SECRET-KEY'), false);
-});
-
-test('loadConfig defaults to gist backend and requires GITHUB_TOKEN and Google Sheets auth there', () => {
-  assert.throws(() => loadConfig({ OAUTH_SECRET }), /GITHUB_TOKEN/);
-  assert.throws(() => loadConfig({ OAUTH_SECRET, STATE_BACKEND: 'gist' }), /GITHUB_TOKEN/);
-  const config = loadConfig({ OAUTH_SECRET, GITHUB_TOKEN: 'ghp_example', ...googleEnv() });
+test('loadConfig defaults to gist backend and requires GITHUB_TOKEN there', () => {
+  const firebaseEnv = { FIREBASE_PROJECT_ID: 'zlambda-test', FIREBASE_SERVICE_ACCOUNT_JSON: SERVICE_ACCOUNT };
+  assert.throws(() => loadConfig({ OAUTH_SECRET, ...firebaseEnv }), /GITHUB_TOKEN/);
+  assert.throws(() => loadConfig({ OAUTH_SECRET, STATE_BACKEND: 'gist', ...firebaseEnv }), /GITHUB_TOKEN/);
+  const config = loadConfig({ OAUTH_SECRET, GITHUB_TOKEN: 'ghp_example', ...firebaseEnv });
   assert.equal(config.stateBackend, 'gist');
   assert.equal(config.githubToken, 'ghp_example');
-  assert.equal(config.authBackend, 'google-sheets');
-
-  assert.throws(
-    () => loadConfig({ OAUTH_SECRET, GITHUB_TOKEN: 'ghp_example' }),
-    /GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON are required when STATE_BACKEND=gist/,
-  );
-  assert.throws(
-    () => loadConfig({ OAUTH_SECRET, STATE_BACKEND: 'gist', GITHUB_TOKEN: 'ghp_example', GOOGLE_SHEET_ID: 'sheet' }),
-    /GOOGLE_SERVICE_ACCOUNT_JSON/,
-  );
-
   assert.equal(
-    loadConfig({ ...fileEnv(), ...googleEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_ID: 'abc123', GIST_FILENAME: 'x.json' }).gistId,
+    loadConfig({ ...fileEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_ID: 'abc123', GIST_FILENAME: 'x.json' }).gistId,
     'abc123',
   );
   assert.equal(
-    loadConfig({ ...fileEnv(), ...googleEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_FILENAME: 'x.json' }).gistFilename,
+    loadConfig({ ...fileEnv(), STATE_BACKEND: 'gist', GITHUB_TOKEN: 'tok', GIST_FILENAME: 'x.json' }).gistFilename,
     'x.json',
   );
   assert.throws(() => loadConfig(fileEnv({ STATE_BACKEND: 'mongo' })), /STATE_BACKEND/);
@@ -322,7 +289,6 @@ test('loadConfig accepts valid numeric overrides', () => {
   assert.equal(config.restartMaxDelayMs, 1000);
   assert.equal(config.stateDir, '/tmp/zlambda-state');
   assert.equal(config.stateFile, '/tmp/zlambda-state/state.json');
-  assert.equal(config.authFile, '/tmp/zlambda-state/auth.json');
   assert.equal(config.servicesDir, '/tmp/zlambda-services');
   assert.equal(config.githubToken, 'token');
 });
