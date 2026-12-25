@@ -194,6 +194,17 @@ For local HTTP (no TLS) use `-H "Origin: http://127.0.0.1:10000"` on POST/DELETE
 
 Validation rules for deploy: `route` matches `^/[a-z0-9][a-z0-9._-]{0,62}$` and is not reserved (`/_admin`, `/ui`, `/db`, `/v1`, `/mcp`, `/oauth`, `/.well-known`); `repo` is `owner/name`; `tag` defaults to `latest`; `asset` defaults to `source`; `startCmd` is a non-empty shell command; `env` is an object of string values (max 64 entries, keys `[A-Za-z_][A-Za-z0-9_]*`, values max 4096 chars; `PORT`, `HOST`, `HOSTNAME`, `BIND_HOST` are reserved).
 
+## Admin console UI
+
+Served at `/` (static files under `public/ui/`). Strict monochrome: only pure `#000` and `#fff` are used; icons are inline monochrome SVGs.
+
+- **Login:** email + password (`POST /auth/login`) sets the HttpOnly `zsession` cookie. Logout calls `POST /auth/logout`. No passwords or tokens are stored in browser storage; the cookie is not readable by JavaScript.
+- **Dashboard (`#/dashboard`):** service metrics (running/total, CPU, memory, control-plane RSS, restarts, uptime) + running services table, refreshed every 5s or via **REFRESH**.
+- **Database activity (`DATABASE ACTIVITY` on the Dashboard):** DB calls, DB errors, cache hit rate, cache entries/max, TTL, Firestore calls (reads/writes), average/max DB latency, and a `DATABASE OPERATIONS` table (calls, errors, avg/max ms per operation). Data comes from the `database` object in `GET /_admin/metrics`; shows `NO DATABASE ACTIVITY YET` / `DATABASE METRICS UNAVAILABLE` fallbacks.
+- **Manage Services (`#/services`):** deploy/replace form (route, repo, tag, asset, startCmd, env `KEY=VALUE` lines), edit prefill, inline two-click delete confirmation, and operation status. Services can be opened via the route link.
+- **Icons:** inline SVG icon set (dashboard, database, refresh, logout, deploy, edit, trash, server, activity, CPU, memory, clock, alerts, key, table, shield, terminal, etc.) used on nav, metric cards, panels, buttons, and status messages; decorative SVGs are `aria-hidden`.
+- Missing/failed metrics or routes show non-fatal status messages; an expired session (401) returns to the login screen.
+
 ## Managed database provider (`/db/v1`)
 
 ZLambda exposes a small JSON database API backed by Firestore, with one or more **logical databases** (namespaced inside the single Spark `(default)` database). Each logical database has its own API key.
